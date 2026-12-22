@@ -278,8 +278,10 @@ class _TullyDynamicsMixin:
 class TullyDynamics(_TullyDynamicsMixin, NonadiabaticDynamicsBase):
     """Nonadiabatic dynamics over analytic Tully models."""
 
-    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None):
-        self._tully_init(model, timestep=timestep, electronic_substeps=electronic_substeps)
+    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None, nonadiabatic=None):
+        self._tully_init(
+            model, timestep=timestep, electronic_substeps=electronic_substeps, nonadiabatic=nonadiabatic
+        )
 
     def _after_electronic_update(self, molecule, excitation_energies, step=None):
         del step
@@ -293,8 +295,10 @@ class TullyDynamics(_TullyDynamicsMixin, NonadiabaticDynamicsBase):
 
 
 class TullyFSSH(_TullyDynamicsMixin, SurfaceHoppingDynamics):
-    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None):
-        self._tully_init(model, timestep=timestep, electronic_substeps=electronic_substeps)
+    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None, nonadiabatic=None):
+        self._tully_init(
+            model, timestep=timestep, electronic_substeps=electronic_substeps, nonadiabatic=nonadiabatic
+        )
 
     def _compute_NACR_for_hop(self, molecule, nac_pairs):
         x = molecule.coordinates[:, 0, 0]
