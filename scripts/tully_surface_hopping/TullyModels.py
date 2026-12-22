@@ -165,7 +165,12 @@ def _tully_seqm_params() -> Dict:
         "scf_eps": 1.0e-8,
         "scf_converger": [1],
         "excited_states": {"n_states": _TULLY_NSTATES},
-        "nonadiabatic": {"tdc_method": "nac_dot_v", "detect_crossings": False},
+        # Tully models have no S0 reference, so the S0/S1 gap termination must stay off.
+        "nonadiabatic": {
+            "tdc_method": "nac_dot_v",
+            "detect_crossings": False,
+            "trajectory_termination": {"enabled": False},
+        },
     }
 
 
@@ -204,6 +209,10 @@ class _TullyDynamicsMixin:
 
     def _setup_states(self, molecule):
         self._nstates = _TULLY_NSTATES
+        # The base class builds nac_dot from these pair keys; without them it is identically zero.
+        self._full_nac_pair_keys = [(0, 1)]
+        self._full_nac_pairs_1based = [(1, 2)]
+        self._full_nac_state_i, self._full_nac_state_j = (0,), (1,)
         nmol = molecule.species.shape[0]
         device = molecule.coordinates.device
         self._ensure_active_states(nmol, device)
@@ -249,7 +258,9 @@ class _TullyDynamicsMixin:
         exc_idx = int(self._active_states[0].item())
         self._active_state = exc_idx
         molecule.active_state = self._active_states + 1
-        molecule.force = molecule.all_forces[:, exc_idx + 1]
+        # Per-trajectory active surface (previously row 0's state was applied to every row).
+        rows = torch.arange(nmol, device=device)
+        molecule.force = molecule.all_forces[rows, self._active_states.to(device) + 1]
         nac_vec = {(0, 1): torch.zeros((nmol, molsize, 3), dtype=dtype, device=device)}
         nac_vec[(0, 1)][:, 0, 0] = nac
         molecule.nac = nac_vec
@@ -270,8 +281,10 @@ class _TullyDynamicsMixin:
 class TullyDynamics(_TullyDynamicsMixin, NonadiabaticDynamicsBase):
     """Nonadiabatic dynamics over analytic Tully models."""
 
-    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None):
-        self._tully_init(model, timestep=timestep, electronic_substeps=electronic_substeps)
+    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None, nonadiabatic=None):
+        self._tully_init(
+            model, timestep=timestep, electronic_substeps=electronic_substeps, nonadiabatic=nonadiabatic
+        )
 
     def _after_electronic_update(self, molecule, excitation_energies, step=None):
         del step
@@ -285,8 +298,10 @@ class TullyDynamics(_TullyDynamicsMixin, NonadiabaticDynamicsBase):
 
 
 class TullyFSSH(_TullyDynamicsMixin, SurfaceHoppingDynamics):
-    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None):
-        self._tully_init(model, timestep=timestep, electronic_substeps=electronic_substeps)
+    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None, nonadiabatic=None):
+        self._tully_init(
+            model, timestep=timestep, electronic_substeps=electronic_substeps, nonadiabatic=nonadiabatic
+        )
 
     def _compute_NACR_for_hop(self, molecule, nac_pairs):
         x = molecule.coordinates[:, 0, 0]
@@ -302,12 +317,11 @@ class TullyFSSH(_TullyDynamicsMixin, SurfaceHoppingDynamics):
 
     def _recompute_active_force(self, molecule):
         state_energies = self._compute_electronic_structure(molecule, learned_parameters={})
-        exc_idx = (
-            int(self._active_states[0].item()) if self._active_states is not None else int(self._active_state)
-        )
-        self._active_state = exc_idx
-        molecule.force = molecule.all_forces[:, exc_idx + 1]
-        self._current_potential = state_energies[:, exc_idx]
+        # Each trajectory follows its own active surface (previously row 0's state was used for all).
+        active = self._active_states.to(molecule.coordinates.device)
+        idx = self._get_arange(active.shape[0], device=molecule.coordinates.device)
+        molecule.force = molecule.all_forces[idx, active + 1]
+        self._current_potential = state_energies[idx, active]
         molecule.Etot = self._current_potential
 
     def _after_electronic_update(self, molecule, excitation_energies, step=None):

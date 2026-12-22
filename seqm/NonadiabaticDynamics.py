@@ -6,6 +6,9 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 from seqm.seqm_functions.rcis_batch import _uniform_molecule_dimensions, packone_batch
+from seqm.utils.counter_rng import counter_uniform
+from seqm.utils.nvtx import nvtx_pop, nvtx_push, nvtx_range
+from seqm.utils.propagation_triton import propagate_per_trajectory_triton, triton_propagation_supported
 from seqm.utils.torch_compile import optional_compile_function
 
 from .dynamics.tdc_hamiltonian_fd import compute_tdc_hamiltonian_fd
@@ -137,6 +140,110 @@ def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: f
     return torch.stack((x, y, th), dim=-1), hop_int
 
 
+# Adaptive substep rule shared by the batch-wide and per-trajectory modes.
+_SUBSTEP_BASE = 8
+_SUBSTEP_MAX = 80
+_SUBSTEP_ETA = 0.25
+_SUBSTEP_MODES = ("batch_max", "per_trajectory")
+_PROPAGATORS = ("auto", "torch", "triton")
+_HOP_RNGS = ("torch", "counter")
+
+
+def _per_trajectory_substeps(
+    nd_old, nd_new, dt_total: float, live=None, base: int = _SUBSTEP_BASE, nmax: int = _SUBSTEP_MAX,
+    eta: float = _SUBSTEP_ETA,
+):
+    """Row-wise form of the adaptive rule in ``_propagate_electronic``, without a host sync.
+
+    For one trajectory the result equals the batch-wide rule applied to that row alone.
+    Rows outside ``live`` get ``base`` so they add no loop iterations.
+    """
+    dmax = torch.maximum(torch.abs(nd_old), torch.abs(nd_new)).amax(dim=(1, 2))
+    djump = torch.abs(nd_new - nd_old).amax(dim=(1, 2))
+    chi = dt_total * torch.maximum(dmax, djump)
+    extra = torch.ceil(torch.clamp((chi - 1.0) / eta, min=0.0))
+    extra = torch.nan_to_num(extra, nan=float(nmax), posinf=float(nmax)).clamp(max=float(nmax))
+    nsub = (base + extra.to(torch.int64)).clamp(max=nmax)
+    if live is not None:
+        nsub = torch.where(live, nsub, torch.full_like(nsub, base))
+    return nsub
+
+
+def _electronic_propagation_masked(amp, e0, e1, nd_old, nd_new, eye, dt_total: float, nsub, nsub_max: int):
+    """Reference propagator with one substep count per row.
+
+    Row ``m`` performs exactly the arithmetic of ``_electronic_propagation_kernel``
+    with ``nsub = nsub[m]``. The loop runs to ``nsub_max`` and freezes rows that
+    have finished.
+    """
+    dtype = amp.dtype
+    de = e1 - e0
+    dnd = nd_new - nd_old
+
+    inv_nsub = torch.reciprocal(nsub.to(dtype))
+    de_sub = de * inv_nsub[:, None]
+    dt_sub = dt_total * inv_nsub
+    half_dt_sub = (0.5 * dt_sub)[:, None]
+    dt_over_hbar = dt_sub / HBAR_EV_FS
+    half_dt_over_hbar = (0.5 * dt_over_hbar)[:, None]
+    one_sixth_dt = (dt_sub / 6.0)[:, None]
+    dt_sub_v = dt_sub[:, None]
+    dt_over_hbar_v = dt_over_hbar[:, None]
+
+    x = amp[..., 0]
+    y = amp[..., 1]
+    th = amp[..., 2]
+
+    for s in range(nsub_max):
+        active = (nsub > s)[:, None]
+        tau = s * inv_nsub
+        tau_half = tau + 0.5 * inv_nsub
+        tau_full = tau + inv_nsub
+
+        e1s = e0 + tau[:, None] * de
+        e2s = e0 + tau_half[:, None] * de
+
+        nd1 = nd_old + tau[:, None, None] * dnd
+        nd2 = nd_old + tau_half[:, None, None] * dnd
+        nd4 = nd_old + tau_full[:, None, None] * dnd
+
+        dx1, dy1 = _electronic_rhs(x, y, th, nd1)
+
+        x2 = x + half_dt_sub * dx1
+        y2 = y + half_dt_sub * dy1
+        th2 = th - half_dt_over_hbar * (e1s + 0.25 * de_sub)
+        dx2, dy2 = _electronic_rhs(x2, y2, th2, nd2)
+
+        x3 = x + half_dt_sub * dx2
+        y3 = y + half_dt_sub * dy2
+        th3 = th2
+        dx3, dy3 = _electronic_rhs(x3, y3, th3, nd2)
+
+        x4 = x + dt_sub_v * dx3
+        y4 = y + dt_sub_v * dy3
+        th4 = th - dt_over_hbar_v * e2s
+        dx4, dy4 = _electronic_rhs(x4, y4, th4, nd4)
+
+        x_new = x + one_sixth_dt * (dx1 + 2.0 * dx2 + 2.0 * dx3 + dx4)
+        y_new = y + one_sixth_dt * (dy1 + 2.0 * dy2 + 2.0 * dy3 + dy4)
+        th_new = th - e2s * dt_over_hbar_v
+        x = torch.where(active, x_new, x)
+        y = torch.where(active, y_new, y)
+        th = torch.where(active, th_new, th)
+
+    th = torch.remainder(th + torch.pi, 2.0 * torch.pi) - torch.pi
+
+    ct = torch.cos(th)
+    st = torch.sin(th)
+    u_re = x * ct - y * st
+    u_im = x * st + y * ct
+    hop_int = u_re.unsqueeze(2) * u_re.unsqueeze(1) + u_im.unsqueeze(2) * u_im.unsqueeze(1)
+    hop_int = hop_int * nd_new * (2.0 * dt_total)
+    hop_int = hop_int * (1.0 - eye)
+
+    return torch.stack((x, y, th), dim=-1), hop_int
+
+
 # =============================================================================
 # Nonadiabatic (mixed quantum–classical) dynamics in the adiabatic electronic basis
 #
@@ -173,6 +280,19 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
     Only excited states are included in the propagated electronic wavefunction
     (no ground-state component).
     """
+
+    # Class-level defaults keep objects built without __init__ (tests, mixins) on the
+    # original behavior.
+    _substep_mode = "batch_max"
+    _propagator = "auto"
+    _hop_rng = "torch"
+    _hop_rng_seed = None
+    _record_substep_demand = False
+    trajectory_ids = None
+    _trajectory_id_tensor = None
+    _hop_step = 0
+    substep_histogram = None
+    substep_batch_counts = None
 
     def __init__(
         self,
@@ -260,6 +380,66 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         self._has_terminated = False
         self._terminate_run = False
         self._reset_cis_guess = False
+
+        # Batch-invariant engine options. Defaults reproduce the original behavior.
+        self._substep_mode = str(na_cfg.get("substep_mode", "batch_max")).strip().lower()
+        self._propagator = str(na_cfg.get("propagator", "auto")).strip().lower()
+        self._hop_rng = str(na_cfg.get("hop_rng", "torch")).strip().lower()
+        for name, value, allowed in (
+            ("substep_mode", self._substep_mode, _SUBSTEP_MODES),
+            ("propagator", self._propagator, _PROPAGATORS),
+            ("hop_rng", self._hop_rng, _HOP_RNGS),
+        ):
+            if value not in allowed:
+                raise ValueError(f"nonadiabatic.{name} must be one of {allowed}, got '{value}'.")
+        seed = na_cfg.get("hop_rng_seed")
+        self._hop_rng_seed: Optional[int] = None if seed is None else int(seed)
+        self._record_substep_demand = bool(na_cfg.get("record_substep_demand", False))
+        if self._hop_rng == "counter" and damp is not None:
+            import warnings
+
+            warnings.warn(
+                "hop_rng='counter' makes hop draws batch-invariant, but Langevin noise still "
+                "uses the global torch RNG.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        # Global trajectory ids keyed into the counter RNG; defaults to batch positions.
+        self.trajectory_ids = None
+        self._trajectory_id_tensor = None
+        self._hop_step = 0
+        # Substep diagnostics: per-trajectory demand histogram (device) and batch-step counts (host).
+        self.substep_histogram: Optional[torch.Tensor] = None
+        self.substep_batch_counts: Dict[int, int] = {}
+
+    def run(self, molecule, steps, learned_parameters=None, reuse_P=True, remove_com=None, seed=None, *args, **kwargs):
+        if seed is not None and self._hop_rng_seed is None:
+            self._hop_rng_seed = int(seed)
+        return super().run(molecule, steps, learned_parameters, reuse_P, remove_com, seed, *args, **kwargs)
+
+    def _trajectory_ids_on(self, nmol: int, device) -> torch.Tensor:
+        cached = self._trajectory_id_tensor
+        if cached is not None and cached.device == torch.device(device) and cached.numel() == nmol:
+            return cached
+        ids = self.trajectory_ids
+        if ids is None:
+            ids = torch.arange(nmol, dtype=torch.int64, device=device)
+        else:
+            ids = torch.as_tensor(ids, dtype=torch.int64).to(device)
+            if ids.shape != (nmol,):
+                raise ValueError(f"trajectory_ids has shape {tuple(ids.shape)}, expected ({nmol},)")
+        self._trajectory_id_tensor = ids
+        return ids
+
+    def _record_substeps(self, nsub: torch.Tensor, live) -> None:
+        weights = None if live is None else live.to(torch.float64)
+        counts = torch.bincount(nsub, weights=weights, minlength=_SUBSTEP_MAX + 1)
+        if weights is None:
+            counts = counts.to(torch.float64)
+        if self.substep_histogram is None or self.substep_histogram.device != counts.device:
+            self.substep_histogram = counts
+        else:
+            self.substep_histogram += counts
 
     def _enable_torch_compile_if_requested(self, molecule):
         was_applied = self._torch_compile_applied
@@ -799,9 +979,14 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
 
         # ------------------------------------------------------------------
         live = self._live_mask()
+        if substeps is None and self._substep_mode == "per_trajectory":
+            self._propagate_per_trajectory(amp, e0, e1, nd_old, nd_new, float(dt_total), live)
+            return
         # Cheap adaptive nsub: default baseline, increase only for NAC spikes.
         # ------------------------------------------------------------------
         if substeps is None:
+            if self._record_substep_demand:
+                self._record_substeps(_per_trajectory_substeps(nd_old, nd_new, float(dt_total), live), live)
             base = 8
             nmax = 80
             eta_nac = 0.25
@@ -822,6 +1007,9 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             extra = torch.ceil(torch.clamp((chi - 1.0) / eta_nac, min=0.0))
             nsub = base + int(extra.to(torch.int64).item())
             nsub = min(nsub, nmax)
+            if self.substep_batch_counts is None:
+                self.substep_batch_counts = {}
+            self.substep_batch_counts[nsub] = self.substep_batch_counts.get(nsub, 0) + 1
         else:
             nsub = int(substeps)
 
@@ -841,6 +1029,40 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             amp[live] = amp_new[live]
             hop_int[~live] = 0.0
             self._hop_integral = hop_int
+
+    def _propagate_per_trajectory(self, amp, e0, e1, nd_old, nd_new, dt_total: float, live):
+        """Adaptive propagation with each trajectory's own substep count.
+
+        A row's result is independent of the other rows in the batch. The Triton
+        path also avoids the host synchronization on the substep count.
+        """
+        nsub = _per_trajectory_substeps(nd_old, nd_new, dt_total, live)
+        self._record_substeps(nsub, live)
+        choice = self._propagator
+        if choice == "triton" and not triton_propagation_supported(amp):
+            raise RuntimeError("nonadiabatic.propagator='triton' needs Triton, FP64 amplitudes and a CUDA device.")
+        if choice == "triton" or (choice == "auto" and triton_propagation_supported(amp)):
+            with nvtx_range("propagation:triton"):
+                amp_new, hop_int = propagate_per_trajectory_triton(
+                    amp, e0, e1, nd_old, nd_new, dt_total, nsub, HBAR_EV_FS
+                )
+        else:
+            eye = self._get_eye(self._nstates, device=amp.device, dtype=amp.dtype).unsqueeze(0)
+            nsub_max = int(nsub.max().item())
+            if nsub_max == _SUBSTEP_BASE:
+                # Every row uses the base count (nsub >= base), so this is the original kernel.
+                propagate = _electronic_propagation_dispatch or _electronic_propagation_kernel
+                amp_new, hop_int = propagate(amp, e0, e1, nd_old, nd_new, eye, dt_total, _SUBSTEP_BASE)
+            else:
+                amp_new, hop_int = _electronic_propagation_masked(
+                    amp, e0, e1, nd_old, nd_new, eye, dt_total, nsub, nsub_max
+                )
+        if live is None:
+            amp.copy_(amp_new)
+        else:
+            amp.copy_(torch.where(live[:, None, None], amp_new, amp))
+            hop_int = hop_int.masked_fill(~live[:, None, None], 0.0)
+        self._hop_integral = hop_int
 
     def _init_termination_state(self, molecule):
         if not self._termination_enabled:
@@ -1084,6 +1306,10 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             "post_hop_holdoff": self._tensor_cpu(getattr(self, "post_hop_holdoff", None)),
             "prev_state": self._tensor_cpu(getattr(self, "prev_state", None)),
             "current_potential": self._tensor_cpu(self._current_potential),
+            "hop_rng_seed": self._hop_rng_seed,
+            "trajectory_ids": (
+                None if self.trajectory_ids is None else torch.as_tensor(self.trajectory_ids, dtype=torch.int64).cpu()
+            ),
         }
         if self._termination_enabled:
             nad_state.update(
@@ -1162,6 +1388,10 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             value = resume_state.get(name)
             if torch.is_tensor(value):
                 setattr(nad, f"_{name}", value.to(device))
+        if resume_state.get("hop_rng_seed") is not None and nad._hop_rng_seed is None:
+            nad._hop_rng_seed = int(resume_state["hop_rng_seed"])
+        if resume_state.get("trajectory_ids") is not None:
+            nad.trajectory_ids = resume_state["trajectory_ids"]
         nad._resume_state = resume_state
         Molecular_Dynamics_Langevin._restore_rng(ckpt)
 
@@ -1217,6 +1447,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             self._apply_langevin_thermostat(molecule)
 
         # ---- Half kick + drift to t+dt ----
+        nvtx_push("nuclear:kick_drift")
         with torch.no_grad():
             live = self._live_mask()
             if live is None:
@@ -1226,7 +1457,9 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
                 molecule.velocities[live] += 0.5 * molecule.acc[live] * dt
                 molecule.coordinates[live] += molecule.velocities[live] * dt
 
-        _ = self._compute_electronic_structure(molecule, learned_parameters, **kwargs)
+        nvtx_pop()
+        with nvtx_range("electronic_structure"):
+            _ = self._compute_electronic_structure(molecule, learned_parameters, **kwargs)
 
         cache_new = self._cache_new
         if not isinstance(cache_new, dict):
@@ -1234,9 +1467,11 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         if not torch.is_tensor(cache_new.get("energies")):
             raise RuntimeError("Missing 'energies' in electronic cache for current step.")
 
-        self._update_termination(molecule, cache_new["energies"], coords_before, i + self.step_offset + 1)
+        with nvtx_range("termination"):
+            self._update_termination(molecule, cache_new["energies"], coords_before, i + self.step_offset + 1)
 
         # ---- Half kick to t+dt (survivors only) ----
+        nvtx_push("nuclear:kick")
         with torch.no_grad():
             live = self._live_mask()
             if live is None:
@@ -1250,6 +1485,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         if self.damp is not None:
             self._apply_langevin_thermostat(molecule)
 
+        nvtx_pop()
         if self._terminate_run:
             cache_old = self._cache_old or {}
             self._copy_cache_entry(cache_old, "energies", cache_new["energies"])
@@ -1260,6 +1496,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
                 self._reset_cis_guess = False
             return
 
+        nvtx_push("tdc")
         if torch.is_tensor(cache_new.get("nac_dot")):
             nac_dt = cache_new.get("nac_dot")
         elif self._tdc_method == "hamiltonian_fd":
@@ -1296,22 +1533,27 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         else:
             raise RuntimeError("Unable to compute time-derivative coupling")
 
+        nvtx_pop()
         # update cooldown timers used for trivial crossing handling
         self.post_hop_holdoff = (self.post_hop_holdoff - 1).clamp(min=0)
 
         # Detect trivial crossings between previous and current ordering
-        self._trivial_crossing_mask = self._detect_crossings(cache_old, cache_new)
+        with nvtx_range("crossings"):
+            self._trivial_crossing_mask = self._detect_crossings(cache_old, cache_new)
         # self._trivial_crossing_mask: (n_mol, nstates) tensor of permutations for crossed mols
 
-        self._propagate_electronic(cache_old, cache_new, substeps=self._electronic_substeps)
+        with nvtx_range("propagation"):
+            self._propagate_electronic(cache_old, cache_new, substeps=self._electronic_substeps)
 
-        self._after_electronic_update(
-            molecule, excitation_energies=cache_new["energies"], step=i + self.step_offset
-        )
+        with nvtx_range("hop"):
+            self._after_electronic_update(
+                molecule, excitation_energies=cache_new["energies"], step=i + self.step_offset
+            )
         if self._has_terminated:
             self._freeze_terminated(molecule)
         # molecule.w = None
 
+        nvtx_push("output:h5")
         if self._h5_writer:
             na_stride = self._h5_writer._write_nonadiabatic
             if na_stride > 0 and ((i + 1) % na_stride == 0):
@@ -1324,6 +1566,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
                     live_mask=self._live_mask(),
                 )
 
+        nvtx_pop()
         # shift caches for next step
         cache_old = self._cache_old or {}
         self._copy_cache_entry(cache_old, "energies", cache_new["energies"])
@@ -1369,7 +1612,13 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
 
         # Cumulative draw per molecule
         cumsum = torch.cumsum(g_rows, dim=1)
-        r = torch.rand(nmol, device=device)
+        if self._hop_rng == "counter":
+            if self._hop_rng_seed is None:
+                raise RuntimeError("hop_rng='counter' needs nonadiabatic.hop_rng_seed or run(seed=...).")
+            ids = self._trajectory_ids_on(nmol, device)
+            r = counter_uniform(self._hop_rng_seed, ids, int(self._hop_step), dtype=cumsum.dtype)
+        else:
+            r = torch.rand(nmol, device=device)
         # Use a strict comparison so a zero-valued draw does not select a
         # zero-probability first bin and turn into a self-hop.
         cmp = cumsum > r.unsqueeze(1)
@@ -1530,7 +1779,9 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
 
         # ---------------- end trivial crossing handling ----------------
 
-        hop_targets_t = self._attempt_hop()
+        self._hop_step = current_step
+        with nvtx_range("hop:attempt"):
+            hop_targets_t = self._attempt_hop()
         if live_mask is not None:
             hop_targets_t = hop_targets_t.masked_fill(~live_mask, -1)
         # Suppress hop attempts for molecules whose active state had a trivial crossing
@@ -1548,6 +1799,7 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
 
         accepted_mask = torch.zeros((nmol,), dtype=torch.bool, device=device)
 
+        nvtx_push("hop:rescale_loop")
         hop_idx_list = hop_idx.tolist()
         for pos, mol in enumerate(hop_idx_list):
             target = int(hop_targets_sel[pos].item())
@@ -1589,6 +1841,7 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
                     )
                 )
 
+        nvtx_pop()
         if accepted_mask.any() or active_crossed:
             self._recompute_active_force(molecule)
             with torch.no_grad():
