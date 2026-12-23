@@ -159,6 +159,7 @@ def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: f
 _SUBSTEP_BASE = 8
 _SUBSTEP_MAX = 80
 _SUBSTEP_ETA = 0.25
+_SUBSTEP_TRIGGER = 1.0
 _SUBSTEP_MODES = ("batch_max", "per_trajectory")
 _PROPAGATORS = ("auto", "torch", "triton")
 _HOP_RNGS = ("torch", "counter")
@@ -166,17 +167,23 @@ _HOP_RNGS = ("torch", "counter")
 
 def _per_trajectory_substeps(
     nd_old, nd_new, dt_total: float, live=None, base: int = _SUBSTEP_BASE, nmax: int = _SUBSTEP_MAX,
-    eta: float = _SUBSTEP_ETA,
+    eta: float = _SUBSTEP_ETA, trigger: float = _SUBSTEP_TRIGGER,
 ):
     """Row-wise form of the adaptive rule in ``_propagate_electronic``, without a host sync.
 
-    For one trajectory the result equals the batch-wide rule applied to that row alone.
-    Rows outside ``live`` get ``base`` so they add no loop iterations.
+    ``nsub = min(base + ceil(max(chi - trigger, 0) / eta), nmax)`` with
+    ``chi = dt * max(|nd_old|, |nd_new|, |nd_new - nd_old|)``. For one trajectory the
+    result equals the batch-wide rule applied to that row alone. Rows outside ``live``
+    get ``base`` so they add no loop iterations.
+
+    RK4 loses about ``0.1 * nsub * (chi / nsub)**6`` of the norm per nuclear step, so
+    the defaults (step ``chi/nsub`` up to 0.25) cost ~1e-3 per stiff step. With
+    ``trigger=0`` the step never exceeds ``eta``.
     """
     dmax = torch.maximum(torch.abs(nd_old), torch.abs(nd_new)).amax(dim=(1, 2))
     djump = torch.abs(nd_new - nd_old).amax(dim=(1, 2))
     chi = dt_total * torch.maximum(dmax, djump)
-    extra = torch.ceil(torch.clamp((chi - 1.0) / eta, min=0.0))
+    extra = torch.ceil(torch.clamp((chi - trigger) / eta, min=0.0))
     extra = torch.nan_to_num(extra, nan=float(nmax), posinf=float(nmax)).clamp(max=float(nmax))
     nsub = (base + extra.to(torch.int64)).clamp(max=nmax)
     if live is not None:
@@ -303,6 +310,10 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
     _hop_rng = "torch"
     _hop_rng_seed = None
     _record_substep_demand = False
+    _substep_base = _SUBSTEP_BASE
+    _substep_max = _SUBSTEP_MAX
+    _substep_eta = _SUBSTEP_ETA
+    _substep_trigger = _SUBSTEP_TRIGGER
     trajectory_ids = None
     _trajectory_id_tensor = None
     _hop_step = 0
@@ -407,6 +418,15 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         seed = na_cfg.get("hop_rng_seed")
         self._hop_rng_seed: Optional[int] = None if seed is None else int(seed)
         self._record_substep_demand = bool(na_cfg.get("record_substep_demand", False))
+        # Adaptive substep rule (both modes): nsub = min(base + ceil(max(chi - trigger, 0) / eta), max).
+        self._substep_base = int(na_cfg.get("substep_base", _SUBSTEP_BASE))
+        self._substep_max = int(na_cfg.get("substep_max", _SUBSTEP_MAX))
+        self._substep_eta = float(na_cfg.get("substep_eta", _SUBSTEP_ETA))
+        self._substep_trigger = float(na_cfg.get("substep_trigger", _SUBSTEP_TRIGGER))
+        if not (1 <= self._substep_base <= self._substep_max):
+            raise ValueError("nonadiabatic.substep_base and substep_max need 1 <= base <= max.")
+        if not (self._substep_eta > 0.0 and self._substep_trigger >= 0.0):
+            raise ValueError("nonadiabatic.substep_eta must be positive and substep_trigger non-negative.")
         if self._hop_rng == "counter" and damp is not None:
             import warnings
 
@@ -445,13 +465,15 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
 
     def _record_substeps(self, nsub: torch.Tensor, live) -> None:
         weights = None if live is None else live.to(torch.float64)
-        counts = torch.bincount(nsub, weights=weights, minlength=_SUBSTEP_MAX + 1)
+        counts = torch.bincount(nsub, weights=weights, minlength=self._substep_max + 1)
         if weights is None:
             counts = counts.to(torch.float64)
-        if self.substep_histogram is None or self.substep_histogram.device != counts.device:
-            self.substep_histogram = counts
+        hist = self.substep_histogram
+        if hist is None or hist.device != counts.device or hist.numel() != counts.numel():
+            self.substep_histogram = counts if hist is None else counts + torch.nn.functional.pad(
+                hist.to(counts.device), (0, counts.numel() - hist.numel()))
         else:
-            self.substep_histogram += counts
+            hist += counts
 
     def _enable_torch_compile_if_requested(self, molecule):
         was_applied = self._torch_compile_applied
@@ -1001,10 +1023,10 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         # ------------------------------------------------------------------
         if substeps is None:
             if self._record_substep_demand:
-                self._record_substeps(_per_trajectory_substeps(nd_old, nd_new, float(dt_total), live), live)
-            base = 8
-            nmax = 80
-            eta_nac = 0.25
+                self._record_substeps(self._substeps_per_row(nd_old, nd_new, float(dt_total), live), live)
+            base = self._substep_base
+            nmax = self._substep_max
+            eta_nac = self._substep_eta
 
             # Dimensionless NAC severity over the nuclear step.
             # chi = dt * max(max |D|, max |Delta D|)
@@ -1019,7 +1041,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             #
             # nsub = base                                if chi <= trigger
             # nsub = base + ceil((chi-trigger)/eta_nac)  otherwise
-            extra = torch.ceil(torch.clamp((chi - 1.0) / eta_nac, min=0.0))
+            extra = torch.ceil(torch.clamp((chi - self._substep_trigger) / eta_nac, min=0.0))
             nsub = base + int(extra.to(torch.int64).item())
             nsub = min(nsub, nmax)
             if self.substep_batch_counts is None:
@@ -1045,13 +1067,19 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             hop_int[~live] = 0.0
             self._hop_integral = hop_int
 
+    def _substeps_per_row(self, nd_old, nd_new, dt_total: float, live):
+        return _per_trajectory_substeps(
+            nd_old, nd_new, dt_total, live, base=self._substep_base, nmax=self._substep_max,
+            eta=self._substep_eta, trigger=self._substep_trigger,
+        )
+
     def _propagate_per_trajectory(self, amp, e0, e1, nd_old, nd_new, dt_total: float, live):
         """Adaptive propagation with each trajectory's own substep count.
 
         A row's result is independent of the other rows in the batch. The Triton
         path also avoids the host synchronization on the substep count.
         """
-        nsub = _per_trajectory_substeps(nd_old, nd_new, dt_total, live)
+        nsub = self._substeps_per_row(nd_old, nd_new, dt_total, live)
         self._record_substeps(nsub, live)
         choice = self._propagator
         if choice == "triton" and not triton_propagation_supported(amp):
@@ -1064,10 +1092,10 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         else:
             eye = self._get_eye(self._nstates, device=amp.device, dtype=amp.dtype).unsqueeze(0)
             nsub_max = int(nsub.max().item())
-            if nsub_max == _SUBSTEP_BASE:
+            if nsub_max == self._substep_base:
                 # Every row uses the base count (nsub >= base), so this is the original kernel.
-                propagate = _electronic_propagation_dispatch or _electronic_propagation_kernel
-                amp_new, hop_int = propagate(amp, e0, e1, nd_old, nd_new, eye, dt_total, _SUBSTEP_BASE)
+                propagate = (_electronic_propagation_dispatch if nsub_max == 8 else None) or _electronic_propagation_kernel
+                amp_new, hop_int = propagate(amp, e0, e1, nd_old, nd_new, eye, dt_total, nsub_max)
             else:
                 amp_new, hop_int = _electronic_propagation_masked(
                     amp, e0, e1, nd_old, nd_new, eye, dt_total, nsub, nsub_max

@@ -106,6 +106,22 @@ def test_masked_propagator_rows_do_not_depend_on_batch_membership():
     torch.testing.assert_close(part_hop, full_hop[sub], rtol=0, atol=1e-13)
 
 
+def test_tight_substep_rule_bounds_the_step_and_cuts_the_norm_error():
+    amp, e0, e1, nd_old, nd_new = _inputs(32, chi=torch.linspace(0.05, 130.0, 32, dtype=torch.float64), seed=5)
+    chi = DT * torch.maximum(torch.maximum(nd_old.abs(), nd_new.abs()), (nd_new - nd_old).abs()).amax(dim=(1, 2))
+    tight = _per_trajectory_substeps(nd_old, nd_new, DT, nmax=100000, eta=0.025, trigger=0.0)
+    assert bool((chi / tight <= 0.025 + 1e-12).all())
+    default = _per_trajectory_substeps(nd_old, nd_new, DT)
+    assert int(default.max()) == 80 and bool((tight >= default).all())
+    eye = torch.eye(3, dtype=torch.float64).unsqueeze(0)
+
+    def norm_err(nsub):
+        out, _ = _electronic_propagation_masked(amp, e0, e1, nd_old, nd_new, eye, DT, nsub, int(nsub.max()))
+        return ((out[..., 0] ** 2 + out[..., 1] ** 2).sum(1) - 1).abs()
+
+    assert float(norm_err(tight).max()) < 1e-6 < float(norm_err(default).max())
+
+
 def test_masked_propagator_norm_error_matches_oracle():
     """RK4 is not unitary; the masked path must reproduce the oracle's norm error, not remove it."""
     amp, e0, e1, nd_old, nd_new = _inputs(16, seed=4)
@@ -150,8 +166,8 @@ V0 = (0.11, 0.18, 0.26, 0.40, 0.55, 0.75)
 T_CROSS = 12.0  # fs; every row reaches the crossing together, as in a large batch
 
 
-def _run_tully(ids, *, substep_mode, steps=200, dt=0.25):
-    na = {"substep_mode": substep_mode, "propagator": "torch", "hop_rng": "counter", "hop_rng_seed": 11}
+def _run_tully(ids, *, substep_mode, steps=200, dt=0.25, **rule):
+    na = {"substep_mode": substep_mode, "propagator": "torch", "hop_rng": "counter", "hop_rng_seed": 11, **rule}
     dyn = tully.TullyFSSH(_sharp_crossing(), timestep=dt, nonadiabatic=na)
     dyn.trajectory_ids = torch.tensor(ids)
     v0 = torch.tensor([V0[i] for i in ids], dtype=torch.double)
@@ -196,3 +212,16 @@ def test_batch_max_engine_couples_trajectories_through_the_substep_count():
         alone = _run_tully([i], substep_mode="batch_max")
         worst = max(worst, float((rows[i]["u"] - alone["u"][0]).abs().max()))
     assert worst > 1e-9
+
+
+def test_engine_uses_the_configured_substep_rule():
+    ids = list(range(len(V0)))
+    rule = dict(substep_eta=0.05, substep_trigger=0.0, substep_max=4096)
+    tight = _run_tully(ids, substep_mode="per_trajectory", **rule)
+    loose = _run_tully(ids, substep_mode="per_trajectory")
+    demand = [n for n, c in enumerate(tight["demand"].tolist()) if c]
+    assert max(demand) > max(n for n, c in enumerate(loose["demand"].tolist()) if c)
+    batch = _run_tully(ids, substep_mode="batch_max", **rule)
+    assert max(batch["batch"]) == max(demand)  # batch-wide max of the same rule
+    norm = lambda r: float(((r["u"] ** 2).sum((1, 2)) - 1).abs().max())  # noqa: E731
+    assert norm(tight) < norm(loose)
