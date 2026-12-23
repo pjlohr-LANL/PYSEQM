@@ -38,6 +38,24 @@ def test_triton_matches_oracle_row_by_row(nmol, nstates):
         torch.testing.assert_close(hop[sl], ref_hop, rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize("nstates, block", [(3, 64), (8, 16)])
+def test_triton_mixed_substeps_above_legacy_cap(nstates, block):
+    # Straddle the block boundary with two different maxima and leave a short row in each block.
+    counts = [8] * (block - 1) + [81, 97, 8]
+    nsub = torch.tensor(counts, device=DEVICE)
+    chi = torch.full((len(counts),), 0.5, dtype=torch.float64)
+    chi[block - 1 : block + 1] = 2.0
+    inputs = tuple(t.to(DEVICE) for t in _inputs(len(counts), nstates=nstates, chi=chi, seed=9))
+    out, hop = propagate_per_trajectory_triton(*inputs, DT, nsub, HBAR_EV_FS)
+    eye = torch.eye(nstates, dtype=torch.float64, device=DEVICE).unsqueeze(0)
+    # The eager kernel takes one scalar count, so group only the reference calls.
+    for count in sorted(set(counts)):
+        rows = nsub == count
+        ref, ref_hop = _electronic_propagation_kernel(*(t[rows] for t in inputs), eye, DT, count)
+        torch.testing.assert_close(_u(out[rows]), _u(ref), rtol=0, atol=1e-12)
+        torch.testing.assert_close(hop[rows], ref_hop, rtol=0, atol=1e-12)
+
+
 def test_triton_rows_are_bitwise_independent_of_the_batch():
     amp, e0, e1, nd_old, nd_new = (t.to(DEVICE) for t in _inputs(130, seed=8))
     nsub = _per_trajectory_substeps(nd_old, nd_new, DT)

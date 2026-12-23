@@ -278,7 +278,9 @@ class _TullyDynamicsMixin:
 class TullyDynamics(_TullyDynamicsMixin, NonadiabaticDynamicsBase):
     """Nonadiabatic dynamics over analytic Tully models."""
 
-    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None, nonadiabatic=None):
+    def __init__(
+        self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None, nonadiabatic=None
+    ):
         self._tully_init(
             model, timestep=timestep, electronic_substeps=electronic_substeps, nonadiabatic=nonadiabatic
         )
@@ -295,7 +297,9 @@ class TullyDynamics(_TullyDynamicsMixin, NonadiabaticDynamicsBase):
 
 
 class TullyFSSH(_TullyDynamicsMixin, SurfaceHoppingDynamics):
-    def __init__(self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None, nonadiabatic=None):
+    def __init__(
+        self, model: TullyModel, *, timestep=0.05, electronic_substeps: int = None, nonadiabatic=None
+    ):
         self._tully_init(
             model, timestep=timestep, electronic_substeps=electronic_substeps, nonadiabatic=nonadiabatic
         )

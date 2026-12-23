@@ -40,6 +40,7 @@ def _constants(dt_total: float, hbar_ev_fs: float, device) -> torch.Tensor:
         _CONSTS[key] = value
     return value
 
+
 if TRITON_AVAILABLE:
 
     @triton.jit
@@ -170,7 +171,8 @@ def triton_propagation_supported(amp: torch.Tensor) -> bool:
         TRITON_AVAILABLE
         and amp.dtype == torch.float64
         and amp.dim() == 3
-        and amp.shape[1] <= MAX_STATES
+        and 1 <= amp.shape[1] <= MAX_STATES
+        and amp.shape[2] == 3
         and (amp.is_cuda or _interpreting())
     )
 
@@ -197,9 +199,22 @@ def propagate_per_trajectory_triton(
     """
     if not TRITON_AVAILABLE:
         raise RuntimeError("Triton is not available")
-    nmol, nstates, three = amp.shape
-    if three != 3 or nstates > MAX_STATES:
-        raise ValueError(f"Unsupported amplitude shape {tuple(amp.shape)}")
+    if not triton_propagation_supported(amp):
+        raise ValueError(f"Expected FP64 GPU amplitudes of shape (nmol, S, 3) with 1 <= S <= {MAX_STATES}.")
+    nmol, nstates, _ = amp.shape
+    # Raw kernel offsets assume these exact layouts. Check metadata without
+    # reading device values or synchronizing the stream.
+    for name, tensor, shape in (
+        ("e0", e0, (nmol, nstates)),
+        ("e1", e1, (nmol, nstates)),
+        ("nd_old", nd_old, (nmol, nstates, nstates)),
+        ("nd_new", nd_new, (nmol, nstates, nstates)),
+        ("nsub", nsub, (nmol,)),
+    ):
+        if tensor.shape != shape or tensor.device != amp.device:
+            raise ValueError(f"{name} must have shape {shape} on {amp.device}.")
+    if nsub.dtype not in (torch.int32, torch.int64):
+        raise ValueError("nsub must contain integer substep counts.")
     amp = amp.contiguous()
     e0 = e0.contiguous()
     e1 = e1.contiguous()

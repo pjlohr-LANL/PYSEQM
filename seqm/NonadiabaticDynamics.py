@@ -1,4 +1,7 @@
+import math
+import warnings
 from dataclasses import dataclass
+from numbers import Integral
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Union
 
@@ -7,7 +10,7 @@ from scipy.optimize import linear_sum_assignment
 
 from seqm.seqm_functions.rcis_batch import _uniform_molecule_dimensions, packone_batch
 from seqm.utils.counter_rng import counter_uniform
-from seqm.utils.nvtx import nvtx_pop, nvtx_push, nvtx_range
+from seqm.utils.nvtx import nvtx_range
 from seqm.utils.propagation_triton import propagate_per_trajectory_triton, triton_propagation_supported
 from seqm.utils.torch_compile import optional_compile_function
 
@@ -93,11 +96,18 @@ def _electronic_rhs(xr, yi, theta, nac_proj):
     return dx, dy
 
 
-def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: float, nsub: int):
+def _electronic_propagation_kernel(
+    amp, e0, e1, nd_old, nd_new, eye, dt_total: float, nsub: int, *, row_substeps=None
+):
+    """RK4 with a shared loop bound and optional independent row counts.
+
+    A scalar count keeps the fixed-step path compilable. With per-row counts,
+    fractions broadcast over states and updates stop after each row's own last step.
+    """
     de = e1 - e0
     dnd = nd_new - nd_old
 
-    inv_nsub = 1.0 / nsub
+    inv_nsub = 1.0 / nsub if row_substeps is None else torch.reciprocal(row_substeps.to(amp.dtype))[:, None]
     de_sub = de * inv_nsub
     dt_sub = dt_total * inv_nsub
     half_dt_sub = 0.5 * dt_sub
@@ -117,6 +127,8 @@ def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: f
         e1s = e0 + tau * de
         e2s = e0 + tau_half * de
 
+        if row_substeps is not None:
+            tau, tau_half, tau_full = tau[..., None], tau_half[..., None], tau_full[..., None]
         nd1 = nd_old + tau * dnd
         nd2 = nd_old + tau_half * dnd
         nd4 = nd_old + tau_full * dnd
@@ -138,9 +150,16 @@ def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: f
         th4 = th - dt_over_hbar * e2s
         dx4, dy4 = _electronic_rhs(x4, y4, th4, nd4)
 
-        x = x + one_sixth_dt * (dx1 + 2.0 * dx2 + 2.0 * dx3 + dx4)
-        y = y + one_sixth_dt * (dy1 + 2.0 * dy2 + 2.0 * dy3 + dy4)
-        th = th - e2s * dt_over_hbar
+        x_next = x + one_sixth_dt * (dx1 + 2.0 * dx2 + 2.0 * dx3 + dx4)
+        y_next = y + one_sixth_dt * (dy1 + 2.0 * dy2 + 2.0 * dy3 + dy4)
+        th_next = th - e2s * dt_over_hbar
+        if row_substeps is None:
+            x, y, th = x_next, y_next, th_next
+        else:
+            active = (s < row_substeps)[:, None]
+            x = torch.where(active, x_next, x)
+            y = torch.where(active, y_next, y)
+            th = torch.where(active, th_next, th)
 
     th = torch.remainder(th + torch.pi, 2.0 * torch.pi) - torch.pi
 
@@ -148,6 +167,7 @@ def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: f
     st = torch.sin(th)
     u_re = x * ct - y * st
     u_im = x * st + y * ct
+    # Preserve the existing end-of-step flux estimate for both stepping modes.
     hop_int = u_re.unsqueeze(2) * u_re.unsqueeze(1) + u_im.unsqueeze(2) * u_im.unsqueeze(1)
     hop_int = hop_int * nd_new * (2.0 * dt_total)
     hop_int = hop_int * (1.0 - eye)
@@ -166,8 +186,14 @@ _HOP_RNGS = ("torch", "counter")
 
 
 def _per_trajectory_substeps(
-    nd_old, nd_new, dt_total: float, live=None, base: int = _SUBSTEP_BASE, nmax: int = _SUBSTEP_MAX,
-    eta: float = _SUBSTEP_ETA, trigger: float = _SUBSTEP_TRIGGER,
+    nd_old,
+    nd_new,
+    dt_total: float,
+    live=None,
+    base: int = _SUBSTEP_BASE,
+    nmax: int = _SUBSTEP_MAX,
+    eta: float = _SUBSTEP_ETA,
+    trigger: float = _SUBSTEP_TRIGGER,
 ):
     """Row-wise form of the adaptive rule in ``_propagate_electronic``, without a host sync.
 
@@ -176,9 +202,8 @@ def _per_trajectory_substeps(
     result equals the batch-wide rule applied to that row alone. Rows outside ``live``
     get ``base`` so they add no loop iterations.
 
-    RK4 loses about ``0.1 * nsub * (chi / nsub)**6`` of the norm per nuclear step, so
-    the defaults (step ``chi/nsub`` up to 0.25) cost ~1e-3 per stiff step. With
-    ``trigger=0`` the step never exceeds ``eta``.
+    With trigger zero, chi/nsub is bounded by eta until the cap binds.
+    This controls the coupling increment, not RK4 error or hop probabilities.
     """
     dmax = torch.maximum(torch.abs(nd_old), torch.abs(nd_new)).amax(dim=(1, 2))
     djump = torch.abs(nd_new - nd_old).amax(dim=(1, 2))
@@ -192,78 +217,10 @@ def _per_trajectory_substeps(
 
 
 def _electronic_propagation_masked(amp, e0, e1, nd_old, nd_new, eye, dt_total: float, nsub, nsub_max: int):
-    """Reference propagator with one substep count per row.
-
-    Row ``m`` performs exactly the arithmetic of ``_electronic_propagation_kernel``
-    with ``nsub = nsub[m]``. The loop runs to ``nsub_max`` and freezes rows that
-    have finished.
-    """
-    dtype = amp.dtype
-    de = e1 - e0
-    dnd = nd_new - nd_old
-
-    inv_nsub = torch.reciprocal(nsub.to(dtype))
-    de_sub = de * inv_nsub[:, None]
-    dt_sub = dt_total * inv_nsub
-    half_dt_sub = (0.5 * dt_sub)[:, None]
-    dt_over_hbar = dt_sub / HBAR_EV_FS
-    half_dt_over_hbar = (0.5 * dt_over_hbar)[:, None]
-    one_sixth_dt = (dt_sub / 6.0)[:, None]
-    dt_sub_v = dt_sub[:, None]
-    dt_over_hbar_v = dt_over_hbar[:, None]
-
-    x = amp[..., 0]
-    y = amp[..., 1]
-    th = amp[..., 2]
-
-    for s in range(nsub_max):
-        active = (nsub > s)[:, None]
-        tau = s * inv_nsub
-        tau_half = tau + 0.5 * inv_nsub
-        tau_full = tau + inv_nsub
-
-        e1s = e0 + tau[:, None] * de
-        e2s = e0 + tau_half[:, None] * de
-
-        nd1 = nd_old + tau[:, None, None] * dnd
-        nd2 = nd_old + tau_half[:, None, None] * dnd
-        nd4 = nd_old + tau_full[:, None, None] * dnd
-
-        dx1, dy1 = _electronic_rhs(x, y, th, nd1)
-
-        x2 = x + half_dt_sub * dx1
-        y2 = y + half_dt_sub * dy1
-        th2 = th - half_dt_over_hbar * (e1s + 0.25 * de_sub)
-        dx2, dy2 = _electronic_rhs(x2, y2, th2, nd2)
-
-        x3 = x + half_dt_sub * dx2
-        y3 = y + half_dt_sub * dy2
-        th3 = th2
-        dx3, dy3 = _electronic_rhs(x3, y3, th3, nd2)
-
-        x4 = x + dt_sub_v * dx3
-        y4 = y + dt_sub_v * dy3
-        th4 = th - dt_over_hbar_v * e2s
-        dx4, dy4 = _electronic_rhs(x4, y4, th4, nd4)
-
-        x_new = x + one_sixth_dt * (dx1 + 2.0 * dx2 + 2.0 * dx3 + dx4)
-        y_new = y + one_sixth_dt * (dy1 + 2.0 * dy2 + 2.0 * dy3 + dy4)
-        th_new = th - e2s * dt_over_hbar_v
-        x = torch.where(active, x_new, x)
-        y = torch.where(active, y_new, y)
-        th = torch.where(active, th_new, th)
-
-    th = torch.remainder(th + torch.pi, 2.0 * torch.pi) - torch.pi
-
-    ct = torch.cos(th)
-    st = torch.sin(th)
-    u_re = x * ct - y * st
-    u_im = x * st + y * ct
-    hop_int = u_re.unsqueeze(2) * u_re.unsqueeze(1) + u_im.unsqueeze(2) * u_im.unsqueeze(1)
-    hop_int = hop_int * nd_new * (2.0 * dt_total)
-    hop_int = hop_int * (1.0 - eye)
-
-    return torch.stack((x, y, th), dim=-1), hop_int
+    """Use the same RK4 update as a single trajectory, masking completed rows."""
+    return _electronic_propagation_kernel(
+        amp, e0, e1, nd_old, nd_new, eye, dt_total, nsub_max, row_substeps=nsub
+    )
 
 
 # =============================================================================
@@ -314,8 +271,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
     _substep_max = _SUBSTEP_MAX
     _substep_eta = _SUBSTEP_ETA
     _substep_trigger = _SUBSTEP_TRIGGER
-    trajectory_ids = None
-    _trajectory_id_tensor = None
+    _trajectory_ids = None
     _hop_step = 0
     substep_histogram = None
     substep_batch_counts = None
@@ -330,6 +286,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         initial_state: Union[int, torch.Tensor] = 1,
         damp: Optional[float] = None,
         *args,
+        trajectory_ids: Optional[Union[List[int], torch.Tensor]] = None,
         **kwargs,
     ):
         if "damp" in kwargs:
@@ -415,21 +372,28 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         ):
             if value not in allowed:
                 raise ValueError(f"nonadiabatic.{name} must be one of {allowed}, got '{value}'.")
+        if self._propagator == "triton" and self._substep_mode != "per_trajectory":
+            raise ValueError("nonadiabatic.propagator='triton' requires substep_mode='per_trajectory'.")
         seed = na_cfg.get("hop_rng_seed")
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, Integral)):
+            raise ValueError("nonadiabatic.hop_rng_seed must be an integer.")
         self._hop_rng_seed: Optional[int] = None if seed is None else int(seed)
         self._record_substep_demand = bool(na_cfg.get("record_substep_demand", False))
         # Adaptive substep rule (both modes): nsub = min(base + ceil(max(chi - trigger, 0) / eta), max).
-        self._substep_base = int(na_cfg.get("substep_base", _SUBSTEP_BASE))
-        self._substep_max = int(na_cfg.get("substep_max", _SUBSTEP_MAX))
+        self._substep_base = na_cfg.get("substep_base", _SUBSTEP_BASE)
+        self._substep_max = na_cfg.get("substep_max", _SUBSTEP_MAX)
         self._substep_eta = float(na_cfg.get("substep_eta", _SUBSTEP_ETA))
         self._substep_trigger = float(na_cfg.get("substep_trigger", _SUBSTEP_TRIGGER))
-        if not (1 <= self._substep_base <= self._substep_max):
-            raise ValueError("nonadiabatic.substep_base and substep_max need 1 <= base <= max.")
-        if not (self._substep_eta > 0.0 and self._substep_trigger >= 0.0):
-            raise ValueError("nonadiabatic.substep_eta must be positive and substep_trigger non-negative.")
+        for key, count in (("substep_base", self._substep_base), ("substep_max", self._substep_max)):
+            if isinstance(count, bool) or not isinstance(count, Integral) or not 1 <= count <= 2**31 - 1:
+                raise ValueError(f"nonadiabatic.{key} must be a positive 32-bit integer.")
+        if self._substep_base > self._substep_max:
+            raise ValueError("nonadiabatic.substep_base must not exceed substep_max.")
+        if not math.isfinite(self._substep_eta) or self._substep_eta <= 0:
+            raise ValueError("nonadiabatic.substep_eta must be finite and positive.")
+        if not math.isfinite(self._substep_trigger) or self._substep_trigger < 0:
+            raise ValueError("nonadiabatic.substep_trigger must be finite and non-negative.")
         if self._hop_rng == "counter" and damp is not None:
-            import warnings
-
             warnings.warn(
                 "hop_rng='counter' makes hop draws batch-invariant, but Langevin noise still "
                 "uses the global torch RNG.",
@@ -437,43 +401,68 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
                 stacklevel=2,
             )
         # Global trajectory ids keyed into the counter RNG; defaults to batch positions.
-        self.trajectory_ids = None
-        self._trajectory_id_tensor = None
+        self.trajectory_ids = trajectory_ids
         self._hop_step = 0
         # Substep diagnostics: per-trajectory demand histogram (device) and batch-step counts (host).
         self.substep_histogram: Optional[torch.Tensor] = None
         self.substep_batch_counts: Dict[int, int] = {}
 
-    def run(self, molecule, steps, learned_parameters=None, reuse_P=True, remove_com=None, seed=None, *args, **kwargs):
-        if seed is not None and self._hop_rng_seed is None:
-            self._hop_rng_seed = int(seed)
+    def run(
+        self,
+        molecule,
+        steps,
+        learned_parameters=None,
+        reuse_P=True,
+        remove_com=None,
+        seed=None,
+        *args,
+        **kwargs,
+    ):
+        if self._hop_rng == "counter":
+            if seed is not None and self.seqm_parameters["nonadiabatic"].get("hop_rng_seed") is None:
+                self._hop_rng_seed = int(seed)
+            if self._hop_rng_seed is None:
+                raise ValueError("Counter hopping needs nonadiabatic.hop_rng_seed or run(seed=...).")
+            self._trajectory_ids_on(molecule.species.shape[0], molecule.coordinates.device)
         return super().run(molecule, steps, learned_parameters, reuse_P, remove_com, seed, *args, **kwargs)
 
+    @property
+    def trajectory_ids(self) -> Optional[torch.Tensor]:
+        """Global IDs for counter-based hop draws, in current batch order."""
+        return self._trajectory_ids
+
+    @trajectory_ids.setter
+    def trajectory_ids(self, value):
+        if value is None:
+            self._trajectory_ids = None
+            return
+        ids = torch.as_tensor(value)
+        if ids.ndim != 1 or ids.dtype == torch.bool or ids.is_floating_point() or ids.is_complex():
+            raise ValueError("trajectory_ids must be a one-dimensional integer sequence.")
+        ids = ids.to(dtype=torch.int64)
+        if ids.unique().numel() != ids.numel():
+            raise ValueError("trajectory_ids must be unique within a batch.")
+        self._trajectory_ids = ids.clone()
+
     def _trajectory_ids_on(self, nmol: int, device) -> torch.Tensor:
-        cached = self._trajectory_id_tensor
-        if cached is not None and cached.device == torch.device(device) and cached.numel() == nmol:
-            return cached
-        ids = self.trajectory_ids
+        ids = self._trajectory_ids
         if ids is None:
-            ids = torch.arange(nmol, dtype=torch.int64, device=device)
-        else:
-            ids = torch.as_tensor(ids, dtype=torch.int64).to(device)
-            if ids.shape != (nmol,):
-                raise ValueError(f"trajectory_ids has shape {tuple(ids.shape)}, expected ({nmol},)")
-        self._trajectory_id_tensor = ids
-        return ids
+            return self._get_arange(nmol, device=device)
+        if ids.shape != (nmol,):
+            raise ValueError(f"trajectory_ids has shape {tuple(ids.shape)}, expected ({nmol},)")
+        # Keep a single source of truth even when the next batch has the same size.
+        if ids.device != torch.device(device):
+            self._trajectory_ids = ids.to(device)
+        return self._trajectory_ids
 
     def _record_substeps(self, nsub: torch.Tensor, live) -> None:
-        weights = None if live is None else live.to(torch.float64)
-        counts = torch.bincount(nsub, weights=weights, minlength=self._substep_max + 1)
-        if weights is None:
-            counts = counts.to(torch.float64)
-        hist = self.substep_histogram
-        if hist is None or hist.device != counts.device or hist.numel() != counts.numel():
-            self.substep_histogram = counts if hist is None else counts + torch.nn.functional.pad(
-                hist.to(counts.device), (0, counts.numel() - hist.numel()))
-        else:
-            hist += counts
+        """Accumulate live row counts only when diagnostics were requested."""
+        if self.substep_histogram is None:
+            self.substep_histogram = nsub.new_zeros(self._substep_max + 1)
+        elif self.substep_histogram.device != nsub.device:
+            self.substep_histogram = self.substep_histogram.to(nsub.device)
+        weights = torch.ones_like(nsub) if live is None else live.to(nsub.dtype)
+        self.substep_histogram.scatter_add_(0, nsub, weights)
 
     def _enable_torch_compile_if_requested(self, molecule):
         was_applied = self._torch_compile_applied
@@ -1005,106 +994,59 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             nd_old = nd_new
 
         amp = self._amp_phase
-        device = amp.device
-        dtype = amp.dtype
-
-        dt_total = self.timestep
-
-        # excitation energies
-        e0 = energies_old
-        e1 = energies_new
-
-        # ------------------------------------------------------------------
+        dt = float(self.timestep)
         live = self._live_mask()
-        if substeps is None and self._substep_mode == "per_trajectory":
-            self._propagate_per_trajectory(amp, e0, e1, nd_old, nd_new, float(dt_total), live)
-            return
-        # Cheap adaptive nsub: default baseline, increase only for NAC spikes.
-        # ------------------------------------------------------------------
+        per_row = self._substep_mode == "per_trajectory"
+        use_triton = per_row and self._propagator != "torch" and triton_propagation_supported(amp)
+        if self._propagator == "triton" and not use_triton:
+            raise RuntimeError(
+                "The Triton propagator requires Triton, a CUDA device and FP64 amplitudes with at most 8 states."
+            )
         if substeps is None:
+            counts = _per_trajectory_substeps(
+                nd_old,
+                nd_new,
+                dt,
+                live,
+                base=self._substep_base,
+                nmax=self._substep_max,
+                eta=self._substep_eta,
+                trigger=self._substep_trigger,
+            )
             if self._record_substep_demand:
-                self._record_substeps(self._substeps_per_row(nd_old, nd_new, float(dt_total), live), live)
-            base = self._substep_base
-            nmax = self._substep_max
-            eta_nac = self._substep_eta
-
-            # Dimensionless NAC severity over the nuclear step.
-            # chi = dt * max(max |D|, max |Delta D|)
-            # With dt = 0.1 fs and D = 100 fs^-1, chi = 10.
-            nd_old_max = nd_old if live is None else nd_old[live]
-            nd_new_max = nd_new if live is None else nd_new[live]
-            dmax = torch.maximum(torch.abs(nd_old_max), torch.abs(nd_new_max)).amax()
-            djump = torch.abs(nd_new_max - nd_old_max).amax()
-            chi = dt_total * torch.maximum(dmax, djump)
-
-            # Soft spike response:
-            #
-            # nsub = base                                if chi <= trigger
-            # nsub = base + ceil((chi-trigger)/eta_nac)  otherwise
-            extra = torch.ceil(torch.clamp((chi - self._substep_trigger) / eta_nac, min=0.0))
-            nsub = base + int(extra.to(torch.int64).item())
-            nsub = min(nsub, nmax)
-            if self.substep_batch_counts is None:
-                self.substep_batch_counts = {}
-            self.substep_batch_counts[nsub] = self.substep_batch_counts.get(nsub, 0) + 1
+                self._record_substeps(counts, live)
         else:
-            nsub = int(substeps)
+            # An explicit count (e.g. a Tully model) overrides the adaptive rule.
+            if not 1 <= int(substeps) <= 2**31 - 1:
+                raise ValueError("Electronic substeps must be a positive 32-bit count.")
+            if use_triton:
+                counts = torch.full((amp.shape[0],), int(substeps), dtype=torch.int32, device=amp.device)
 
-        eye = self._get_eye(self._nstates, device=device, dtype=dtype).unsqueeze(0)
-        # Inductor unrolls the Python RK4 loop. The common eight-substep graph
-        # is small and profitable, while larger adaptive nsub values produced
-        # very large, severely regressive graphs. Keep those cases eager.
-        if nsub == 8 and _electronic_propagation_dispatch is not None:
-            propagate = _electronic_propagation_dispatch
-        else:
-            propagate = _electronic_propagation_kernel
-        amp_new, hop_int = propagate(amp, e0, e1, nd_old, nd_new, eye, float(dt_total), nsub)
-        if live is None:
-            amp.copy_(amp_new)
-            self._hop_integral = hop_int
-        else:
-            amp[live] = amp_new[live]
-            hop_int[~live] = 0.0
-            self._hop_integral = hop_int
-
-    def _substeps_per_row(self, nd_old, nd_new, dt_total: float, live):
-        return _per_trajectory_substeps(
-            nd_old, nd_new, dt_total, live, base=self._substep_base, nmax=self._substep_max,
-            eta=self._substep_eta, trigger=self._substep_trigger,
-        )
-
-    def _propagate_per_trajectory(self, amp, e0, e1, nd_old, nd_new, dt_total: float, live):
-        """Adaptive propagation with each trajectory's own substep count.
-
-        A row's result is independent of the other rows in the batch. The Triton
-        path also avoids the host synchronization on the substep count.
-        """
-        nsub = self._substeps_per_row(nd_old, nd_new, dt_total, live)
-        self._record_substeps(nsub, live)
-        choice = self._propagator
-        if choice == "triton" and not triton_propagation_supported(amp):
-            raise RuntimeError("nonadiabatic.propagator='triton' needs Triton, FP64 amplitudes and a CUDA device.")
-        if choice == "triton" or (choice == "auto" and triton_propagation_supported(amp)):
+        if use_triton:
+            # Keep counts on device. Each program masks work past a trajectory's final substep.
             with nvtx_range("propagation:triton"):
                 amp_new, hop_int = propagate_per_trajectory_triton(
-                    amp, e0, e1, nd_old, nd_new, dt_total, nsub, HBAR_EV_FS
+                    amp, energies_old, energies_new, nd_old, nd_new, dt, counts, HBAR_EV_FS
                 )
         else:
+            nsub = int(counts.max().item()) if substeps is None else int(substeps)
+            if self._record_substep_demand and not per_row and substeps is None:
+                self.substep_batch_counts[nsub] = self.substep_batch_counts.get(nsub, 0) + 1
             eye = self._get_eye(self._nstates, device=amp.device, dtype=amp.dtype).unsqueeze(0)
-            nsub_max = int(nsub.max().item())
-            if nsub_max == self._substep_base:
-                # Every row uses the base count (nsub >= base), so this is the original kernel.
-                propagate = (_electronic_propagation_dispatch if nsub_max == 8 else None) or _electronic_propagation_kernel
-                amp_new, hop_int = propagate(amp, e0, e1, nd_old, nd_new, eye, dt_total, nsub_max)
+            args = (amp, energies_old, energies_new, nd_old, nd_new, eye, dt)
+            if per_row and substeps is None and nsub > self._substep_base:
+                amp_new, hop_int = _electronic_propagation_masked(*args, counts, nsub)
             else:
-                amp_new, hop_int = _electronic_propagation_masked(
-                    amp, e0, e1, nd_old, nd_new, eye, dt_total, nsub, nsub_max
-                )
-        if live is None:
-            amp.copy_(amp_new)
-        else:
-            amp.copy_(torch.where(live[:, None, None], amp_new, amp))
+                # Inductor unrolls the loop. Compile only the uniform eight-step case.
+                propagate = _electronic_propagation_kernel
+                if nsub == 8 and _electronic_propagation_dispatch is not None:
+                    propagate = _electronic_propagation_dispatch
+                amp_new, hop_int = propagate(*args, nsub)
+
+        if live is not None:
+            amp_new = torch.where(live[:, None, None], amp_new, amp)
             hop_int = hop_int.masked_fill(~live[:, None, None], 0.0)
+        amp.copy_(amp_new)
         self._hop_integral = hop_int
 
     def _init_termination_state(self, molecule):
@@ -1352,7 +1294,9 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             "current_potential": self._tensor_cpu(self._current_potential),
             "hop_rng_seed": self._hop_rng_seed,
             "trajectory_ids": (
-                None if self.trajectory_ids is None else torch.as_tensor(self.trajectory_ids, dtype=torch.int64).cpu()
+                None
+                if self.trajectory_ids is None
+                else torch.as_tensor(self.trajectory_ids, dtype=torch.int64).cpu()
             ),
         }
         if self._termination_enabled:
@@ -1491,8 +1435,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             self._apply_langevin_thermostat(molecule)
 
         # ---- Half kick + drift to t+dt ----
-        nvtx_push("nuclear:kick_drift")
-        with torch.no_grad():
+        with nvtx_range("nuclear:kick_drift"), torch.no_grad():
             live = self._live_mask()
             if live is None:
                 molecule.velocities.add_(0.5 * molecule.acc * dt)
@@ -1501,7 +1444,6 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
                 molecule.velocities[live] += 0.5 * molecule.acc[live] * dt
                 molecule.coordinates[live] += molecule.velocities[live] * dt
 
-        nvtx_pop()
         with nvtx_range("electronic_structure"):
             _ = self._compute_electronic_structure(molecule, learned_parameters, **kwargs)
 
@@ -1512,24 +1454,24 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             raise RuntimeError("Missing 'energies' in electronic cache for current step.")
 
         with nvtx_range("termination"):
-            self._update_termination(molecule, cache_new["energies"], coords_before, i + self.step_offset + 1)
+            # The MD loop already starts at step_offset, including after a restart.
+            self._update_termination(molecule, cache_new["energies"], coords_before, i + 1)
 
         # ---- Half kick to t+dt (survivors only) ----
-        nvtx_push("nuclear:kick")
-        with torch.no_grad():
-            live = self._live_mask()
-            if live is None:
-                molecule.acc = molecule.force * molecule.mass_inverse * CONSTANTS.ACC_SCALE
-                molecule.velocities.add_(0.5 * molecule.acc * dt)
-            else:
-                molecule.acc = molecule.force * molecule.mass_inverse * CONSTANTS.ACC_SCALE
-                molecule.acc[~live] = 0.0
-                molecule.velocities[live] += 0.5 * molecule.acc[live] * dt
+        with nvtx_range("nuclear:kick"):
+            with torch.no_grad():
+                live = self._live_mask()
+                if live is None:
+                    molecule.acc = molecule.force * molecule.mass_inverse * CONSTANTS.ACC_SCALE
+                    molecule.velocities.add_(0.5 * molecule.acc * dt)
+                else:
+                    molecule.acc = molecule.force * molecule.mass_inverse * CONSTANTS.ACC_SCALE
+                    molecule.acc[~live] = 0.0
+                    molecule.velocities[live] += 0.5 * molecule.acc[live] * dt
 
-        if self.damp is not None:
-            self._apply_langevin_thermostat(molecule)
+            if self.damp is not None:
+                self._apply_langevin_thermostat(molecule)
 
-        nvtx_pop()
         if self._terminate_run:
             cache_old = self._cache_old or {}
             self._copy_cache_entry(cache_old, "energies", cache_new["energies"])
@@ -1540,37 +1482,36 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
                 self._reset_cis_guess = False
             return
 
-        nvtx_push("tdc")
-        if torch.is_tensor(cache_new.get("nac_dot")):
-            nac_dt = cache_new.get("nac_dot")
-        elif self._tdc_method == "hamiltonian_fd":
-            nac_dt = compute_tdc_hamiltonian_fd(
-                self, molecule, cache_new, learned_parameters, vel_old, acc_old, validate=False
-            )
-            if not self._cache_prev_cis_amp:
-                cache_new.pop("cis_amp", None)
-        elif self._tdc_method == "overlap":
-            nac_dt = self._time_derivative_coupling(
-                molecule, coords_prev, mos_prev, cache_old.get("cis_amp"), cache_new.get("cis_amp"), dt
-            )
-            if nac_dt is None:
-                # print("Bad previous overlap")
+        with nvtx_range("tdc"):
+            if torch.is_tensor(cache_new.get("nac_dot")):
+                nac_dt = cache_new.get("nac_dot")
+            elif self._tdc_method == "hamiltonian_fd":
                 nac_dt = compute_tdc_hamiltonian_fd(
-                    self, molecule, cache_new, learned_parameters, vel_old, acc_old, validate=True
+                    self, molecule, cache_new, learned_parameters, vel_old, acc_old, validate=False
                 )
-                with torch.no_grad():
-                    self._packed_overlap_prev = packone_batch(
-                        overlap_matrix_current_geometry(molecule), *self._overlap_pack_spec
+                if not self._cache_prev_cis_amp:
+                    cache_new.pop("cis_amp", None)
+            elif self._tdc_method == "overlap":
+                nac_dt = self._time_derivative_coupling(
+                    molecule, coords_prev, mos_prev, cache_old.get("cis_amp"), cache_new.get("cis_amp"), dt
+                )
+                if nac_dt is None:
+                    # print("Bad previous overlap")
+                    nac_dt = compute_tdc_hamiltonian_fd(
+                        self, molecule, cache_new, learned_parameters, vel_old, acc_old, validate=True
                     )
-        else:
-            raise RuntimeError(f"Unsupported TDC method '{self._tdc_method}'.")
+                    with torch.no_grad():
+                        self._packed_overlap_prev = packone_batch(
+                            overlap_matrix_current_geometry(molecule), *self._overlap_pack_spec
+                        )
+            else:
+                raise RuntimeError(f"Unsupported TDC method '{self._tdc_method}'.")
 
-        if torch.is_tensor(nac_dt):
-            cache_new["nac_dot"] = nac_dt
-        else:
-            raise RuntimeError("Unable to compute time-derivative coupling")
+            if torch.is_tensor(nac_dt):
+                cache_new["nac_dot"] = nac_dt
+            else:
+                raise RuntimeError("Unable to compute time-derivative coupling")
 
-        nvtx_pop()
         # update cooldown timers used for trivial crossing handling
         self.post_hop_holdoff = (self.post_hop_holdoff - 1).clamp(min=0)
 
@@ -1583,27 +1524,24 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             self._propagate_electronic(cache_old, cache_new, substeps=self._electronic_substeps)
 
         with nvtx_range("hop"):
-            self._after_electronic_update(
-                molecule, excitation_energies=cache_new["energies"], step=i + self.step_offset
-            )
+            self._after_electronic_update(molecule, excitation_energies=cache_new["energies"], step=i)
         if self._has_terminated:
             self._freeze_terminated(molecule)
         # molecule.w = None
 
-        nvtx_push("output:h5")
-        if self._h5_writer:
-            na_stride = self._h5_writer._write_nonadiabatic
-            if na_stride > 0 and ((i + 1) % na_stride == 0):
-                amplitudes = self._coeffs_complex()
-                self._h5_writer.append_nonadiabatic(
-                    i + 1,
-                    active_states=self._active_states + 1,
-                    amplitudes=amplitudes,
-                    nac_dot=cache_new.get("nac_dot"),
-                    live_mask=self._live_mask(),
-                )
+        with nvtx_range("output:h5"):
+            if self._h5_writer:
+                na_stride = self._h5_writer._write_nonadiabatic
+                if na_stride > 0 and ((i + 1) % na_stride == 0):
+                    amplitudes = self._coeffs_complex()
+                    self._h5_writer.append_nonadiabatic(
+                        i + 1,
+                        active_states=self._active_states + 1,
+                        amplitudes=amplitudes,
+                        nac_dot=cache_new.get("nac_dot"),
+                        live_mask=self._live_mask(),
+                    )
 
-        nvtx_pop()
         # shift caches for next step
         cache_old = self._cache_old or {}
         self._copy_cache_entry(cache_old, "energies", cache_new["energies"])
@@ -1836,49 +1774,48 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
 
         accepted_mask = torch.zeros((nmol,), dtype=torch.bool, device=device)
 
-        nvtx_push("hop:rescale_loop")
-        hop_idx_list = hop_idx.tolist()
-        for pos, mol in enumerate(hop_idx_list):
-            target = int(hop_targets_sel[pos].item())
-            exc_idx = int(self._active_states[mol].item())
-            dE = float((excitation_energies[mol, target] - excitation_energies[mol, exc_idx]).item())
-            success = self._rescale_velocity_along_nac(
-                nac_matrix, exc_idx, target, molecule, dE, mol_index=mol
-            )
-
-            if success:
-                self._active_states[mol] = target
-                accepted_mask[mol] = True
-                self.post_hop_holdoff[mol] = 2
-                if self._decohere_on_hop:
-                    self._amp_phase[mol].zero_()
-                    self._amp_phase[mol, target, 0] = 1.0
-                self.hop_log.append(
-                    HopEvent(
-                        step=current_step + 1,
-                        from_state=exc_idx,
-                        to_state=target,
-                        accepted=True,
-                        mol_index=mol,
-                    )
-                )
-            else:
-                # Hop rejected after rescale attempt
-                if self._decohere_on_hop:
-                    self._amp_phase[mol].zero_()
-                    self._amp_phase[mol, exc_idx, 0] = 1.0
-                self.hop_log.append(
-                    HopEvent(
-                        step=current_step + 1,
-                        from_state=exc_idx,
-                        to_state=target,
-                        accepted=False,
-                        mol_index=mol,
-                        reason="Frustrated hop",
-                    )
+        with nvtx_range("hop:rescale_loop"):
+            hop_idx_list = hop_idx.tolist()
+            for pos, mol in enumerate(hop_idx_list):
+                target = int(hop_targets_sel[pos].item())
+                exc_idx = int(self._active_states[mol].item())
+                dE = float((excitation_energies[mol, target] - excitation_energies[mol, exc_idx]).item())
+                success = self._rescale_velocity_along_nac(
+                    nac_matrix, exc_idx, target, molecule, dE, mol_index=mol
                 )
 
-        nvtx_pop()
+                if success:
+                    self._active_states[mol] = target
+                    accepted_mask[mol] = True
+                    self.post_hop_holdoff[mol] = 2
+                    if self._decohere_on_hop:
+                        self._amp_phase[mol].zero_()
+                        self._amp_phase[mol, target, 0] = 1.0
+                    self.hop_log.append(
+                        HopEvent(
+                            step=current_step + 1,
+                            from_state=exc_idx,
+                            to_state=target,
+                            accepted=True,
+                            mol_index=mol,
+                        )
+                    )
+                else:
+                    # Hop rejected after rescale attempt
+                    if self._decohere_on_hop:
+                        self._amp_phase[mol].zero_()
+                        self._amp_phase[mol, exc_idx, 0] = 1.0
+                    self.hop_log.append(
+                        HopEvent(
+                            step=current_step + 1,
+                            from_state=exc_idx,
+                            to_state=target,
+                            accepted=False,
+                            mol_index=mol,
+                            reason="Frustrated hop",
+                        )
+                    )
+
         if accepted_mask.any() or active_crossed:
             acc_kick = molecule.acc  # rebound, not modified, by the update below
             self._recompute_active_force(molecule)

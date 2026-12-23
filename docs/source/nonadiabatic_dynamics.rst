@@ -118,8 +118,8 @@ on ``S2``. All state numbers in user input are 1-based excited-state indices.
 If ``molecule.velocities`` is already defined before ``dyn.run(...)``, PYSEQM
 uses those velocities directly. They must have shape ``(nmol, natoms, 3)`` and
 units of Angstrom/fs. If velocities are not set, they are sampled from a
-Maxwell-Boltzmann distribution at ``Temp``. The ``seed`` argument controls both
-initial velocity sampling and stochastic hop draws.
+Maxwell-Boltzmann distribution at ``Temp``. By default, the ``seed`` argument
+controls both initial velocity sampling and stochastic hop draws.
 
 Important FSSH inputs
 ---------------------
@@ -164,8 +164,8 @@ Important FSSH inputs
   Supported values are:
 
   - ``'overlap'``: the default. It uses finite differences of state overlaps
-     and falls back to
-    ``'hamiltonian_fd'`` for a step when the orbitals are not tracked reliably.
+    and falls back to ``'hamiltonian_fd'`` for a step when the orbitals are
+    not tracked reliably.
   - ``'hamiltonian_fd'``: CIS time-derivative couplings between all states. It differentiates the CIS operator, including the
     orbital response, so it equals ``'nac_dot_v'`` up to the finite-difference step used for the integral
     derivatives, at a cost nearly independent of the number of states. Energy gaps are clamped from below at 1e-5 eV (sign of ``J - I`` kept), because
@@ -191,6 +191,75 @@ Important FSSH inputs
 
 ``nonadiabatic['detect_crossings']``
   Enables trivial crossing detection. The default is ``True``.
+
+Independent electronic substeps and hop draws
+---------------------------------------------
+
+By default all trajectories use the largest RK4 substep count requested by
+any live trajectory (``substep_mode="batch_max"``). The default hop sampler
+uses PyTorch's global random stream (``hop_rng="torch"``). These settings can
+be changed independently.
+
+For example, to split the two trajectories above across runs, set the
+following options before constructing the driver. Assign each trajectory a
+unique integer ID and keep that ID with its initial conditions across runs.
+
+.. code-block:: python
+
+   seqm_parameters["nonadiabatic"].update(
+       substep_mode="per_trajectory",
+       propagator="auto",
+       hop_rng="counter",
+       hop_rng_seed=422,
+   )
+   dyn = SurfaceHoppingDynamics(
+       seqm_parameters=seqm_parameters,
+       trajectory_ids=[91, 11],
+       timestep=0.1,
+       initial_state=2,
+       output=output,
+   ).to(device)
+
+With ``per_trajectory``, each trajectory uses the count it would request on
+its own. The ``auto`` backend selects Triton for supported FP64 GPU batches
+with at most eight electronic states and otherwise uses PyTorch. Use
+``torch`` to select the reference implementation. An explicit ``triton``
+request requires per-trajectory stepping and a supported device.
+
+Counter draws depend on the hop seed, trajectory ID and absolute step.
+The hop seed defaults to the ``seed`` passed to ``run``. Checkpoints store
+the seed and IDs. Omitting IDs uses positions in the current batch, so
+separate batches can reuse the same draws. Assigning new IDs alone does
+not reorder the molecular or electronic state.
+
+These options isolate electronic integration and hop draws for identical
+input histories. Initial velocity sampling and Langevin noise still use the
+global PyTorch random stream. An unreliable overlap can also trigger the
+finite-difference coupling fallback for the entire batch.
+
+Adaptive RK4 settings
+~~~~~~~~~~~~~~~~~~~~~
+
+Both modes use the largest absolute element of the previous coupling
+matrix, the current matrix and their difference, multiplied by the nuclear
+timestep. Denote this dimensionless value by ``chi``. The requested count is
+
+.. code-block:: python
+
+   min(substep_max, substep_base + ceil(max(chi - substep_trigger, 0) / substep_eta))
+
+The defaults are ``substep_base=8``, ``substep_max=80``, ``substep_trigger=1.0``
+and ``substep_eta=0.25``. To inspect the live rows' requested counts, set
+``record_substep_demand=True`` in ``nonadiabatic`` and read
+``dyn.substep_histogram`` after the run. Bin ``n`` counts requests for ``n``
+substeps after capping. A large population in the last bin merits a
+convergence check.
+
+RK4 can lose electronic norm during strong coupling spikes. Check the sum
+of electronic populations and repeat with a smaller ``substep_eta`` and
+higher cap where needed. Independently check convergence of hop statistics
+with the nuclear timestep. The hopping flux still uses the electronic
+amplitudes and coupling at the end of the nuclear step.
 
 Output and HDF5 layout
 ----------------------

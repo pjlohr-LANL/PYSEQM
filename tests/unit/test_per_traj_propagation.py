@@ -5,7 +5,9 @@ import math
 import pytest
 import torch
 
+from scripts.tully_surface_hopping import TullyModels as tully
 from seqm.NonadiabaticDynamics import (
+    HBAR_EV_FS,
     _electronic_propagation_kernel,
     _electronic_propagation_masked,
     _per_trajectory_substeps,
@@ -97,7 +99,9 @@ def test_masked_propagator_rows_do_not_depend_on_batch_membership():
     amp, e0, e1, nd_old, nd_new = _inputs(40, seed=3)
     nsub = _per_trajectory_substeps(nd_old, nd_new, DT)
     eye = torch.eye(3, dtype=torch.float64).unsqueeze(0)
-    full, full_hop = _electronic_propagation_masked(amp, e0, e1, nd_old, nd_new, eye, DT, nsub, int(nsub.max()))
+    full, full_hop = _electronic_propagation_masked(
+        amp, e0, e1, nd_old, nd_new, eye, DT, nsub, int(nsub.max())
+    )
     sub = torch.tensor([5, 17, 2, 33])
     part, part_hop = _electronic_propagation_masked(
         amp[sub], e0[sub], e1[sub], nd_old[sub], nd_new[sub], eye, DT, nsub[sub], int(nsub[sub].max())
@@ -107,8 +111,12 @@ def test_masked_propagator_rows_do_not_depend_on_batch_membership():
 
 
 def test_tight_substep_rule_bounds_the_step_and_cuts_the_norm_error():
-    amp, e0, e1, nd_old, nd_new = _inputs(32, chi=torch.linspace(0.05, 130.0, 32, dtype=torch.float64), seed=5)
-    chi = DT * torch.maximum(torch.maximum(nd_old.abs(), nd_new.abs()), (nd_new - nd_old).abs()).amax(dim=(1, 2))
+    amp, e0, e1, nd_old, nd_new = _inputs(
+        32, chi=torch.linspace(0.05, 130.0, 32, dtype=torch.float64), seed=5
+    )
+    chi = DT * torch.maximum(torch.maximum(nd_old.abs(), nd_new.abs()), (nd_new - nd_old).abs()).amax(
+        dim=(1, 2)
+    )
     tight = _per_trajectory_substeps(nd_old, nd_new, DT, nmax=100000, eta=0.025, trigger=0.0)
     assert bool((chi / tight <= 0.025 + 1e-12).all())
     default = _per_trajectory_substeps(nd_old, nd_new, DT)
@@ -131,7 +139,9 @@ def test_masked_propagator_norm_error_matches_oracle():
     norm = (out[..., 0] ** 2 + out[..., 1] ** 2).sum(1)
     for m in range(16):
         sl = slice(m, m + 1)
-        ref, _ = _electronic_propagation_kernel(amp[sl], e0[sl], e1[sl], nd_old[sl], nd_new[sl], eye, DT, int(nsub[m]))
+        ref, _ = _electronic_propagation_kernel(
+            amp[sl], e0[sl], e1[sl], nd_old[sl], nd_new[sl], eye, DT, int(nsub[m])
+        )
         ref_norm = (ref[..., 0] ** 2 + ref[..., 1] ** 2).sum(1)
         torch.testing.assert_close(norm[sl], ref_norm, rtol=0, atol=1e-13)
 
@@ -140,11 +150,8 @@ def test_masked_propagator_norm_error_matches_oracle():
 # Engine level: Tully FSSH with a sharp avoided crossing.
 # ---------------------------------------------------------------------------
 
-tully = pytest.importorskip("scripts.tully_surface_hopping.TullyModels")
-
 
 def _sharp_crossing():
-    base = tully.TullyModel.single_crossing()
     A, B, C, D = 0.27211386246, 3.02356179940, 0.13605693123 * 0.02, 3.57106482609
 
     def pot(x):
@@ -156,7 +163,6 @@ def _sharp_crossing():
         dV12 = -2.0 * D * x * V12
         return tully.TullyModel._two_state_from_diabatic(V11, -V11, V12, dV11, -dV11, dV12)
 
-    del base
     return tully.TullyModel(pot, name="sharp")
 
 
@@ -167,23 +173,40 @@ T_CROSS = 12.0  # fs; every row reaches the crossing together, as in a large bat
 
 
 def _run_tully(ids, *, substep_mode, steps=200, dt=0.25, **rule):
-    na = {"substep_mode": substep_mode, "propagator": "torch", "hop_rng": "counter", "hop_rng_seed": 11, **rule}
+    na = {
+        "substep_mode": substep_mode,
+        "propagator": "torch",
+        "hop_rng": "counter",
+        "hop_rng_seed": 11,
+        "record_substep_demand": True,
+        **rule,
+    }
     dyn = tully.TullyFSSH(_sharp_crossing(), timestep=dt, nonadiabatic=na)
     dyn.trajectory_ids = torch.tensor(ids)
     v0 = torch.tensor([V0[i] for i in ids], dtype=torch.double)
-    mol = tully.TullyMolecule(x0=-T_CROSS * v0, v0=v0,
-                              mass=1.0971598, dtype=torch.double)
+    mol = tully.TullyMolecule(x0=-T_CROSS * v0, v0=v0, mass=1.0971598, dtype=torch.double)
     with contextlib.redirect_stdout(io.StringIO()):
         dyn.run(mol, steps=steps, reuse_P=True, remove_com=None, seed=99)
     hops = sorted((int(ids[e.mol_index]), e.step, e.from_state, e.to_state, e.accepted) for e in dyn.hop_log)
-    return dict(x=mol.coordinates[:, 0, 0].clone(), v=mol.velocities[:, 0, 0].clone(),
-                state=dyn._active_states.clone(), u=_u(dyn._amp_phase.clone()), hops=hops,
-                demand=dyn.substep_histogram, batch=dyn.substep_batch_counts)
+    return dict(
+        x=mol.coordinates[:, 0, 0].clone(),
+        v=mol.velocities[:, 0, 0].clone(),
+        state=dyn._active_states.clone(),
+        u=_u(dyn._amp_phase.clone()),
+        hops=hops,
+        demand=dyn.substep_histogram,
+        batch=dyn.substep_batch_counts,
+    )
 
 
 def _split(result, ids):
-    return {i: {k: (v[pos] if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == len(ids) else v)
-                for k, v in result.items()} for pos, i in enumerate(ids)}
+    return {
+        i: {
+            k: (v[pos] if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == len(ids) else v)
+            for k, v in result.items()
+        }
+        for pos, i in enumerate(ids)
+    }
 
 
 def test_per_trajectory_engine_is_batch_invariant():
@@ -223,5 +246,104 @@ def test_engine_uses_the_configured_substep_rule():
     assert max(demand) > max(n for n, c in enumerate(loose["demand"].tolist()) if c)
     batch = _run_tully(ids, substep_mode="batch_max", **rule)
     assert max(batch["batch"]) == max(demand)  # batch-wide max of the same rule
-    norm = lambda r: float(((r["u"] ** 2).sum((1, 2)) - 1).abs().max())  # noqa: E731
+
+    def norm(r):
+        return float(((r["u"] ** 2).sum((1, 2)) - 1).abs().max())
+
     assert norm(tight) < norm(loose)
+
+
+@pytest.mark.parametrize("mode", ["batch_max", "per_trajectory"])
+def test_adaptive_counts_ignore_inactive_rows(mode):
+    options = {"substep_mode": mode, "propagator": "torch", "record_substep_demand": True}
+    dyn = tully.TullyFSSH(tully.TullyModel.single_crossing(), timestep=DT, nonadiabatic=options)
+    dyn._termination_enabled = dyn._has_terminated = True
+    dyn._live_mask_cache = torch.tensor([True, True, False])
+    chi = torch.tensor([0.1, 1.5, 50.0], dtype=torch.float64)
+    amp, e0, e1, nd, _ = _inputs(3, nstates=2, chi=chi)
+    dyn._amp_phase = amp.clone()
+    dyn._propagate_electronic({"energies": e0, "nac_dot": nd}, {"energies": e1, "nac_dot": nd})
+    assert torch.equal(dyn._amp_phase[2], amp[2])
+    assert torch.count_nonzero(dyn._hop_integral[2]) == 0
+    assert dyn.substep_histogram.sum() == 2
+    assert dyn.substep_histogram[8] == dyn.substep_histogram[10] == 1
+    assert dyn.substep_batch_counts == ({10: 1} if mode == "batch_max" else {})
+
+
+def test_constant_two_state_coupling_matches_analytic_population():
+    # A fixed 1 eV gap and an antisymmetric, constant time-derivative coupling.
+    tau = 5.0
+    gap = 1.0
+    omega = math.hypot(tau, gap / (2 * HBAR_EV_FS))
+    expected = (tau * math.sin(omega * DT) / omega) ** 2
+    cfg = {"substep_mode": "per_trajectory", "substep_base": 64, "propagator": "auto"}
+    dyn = tully.TullyFSSH(tully.TullyModel.single_crossing(), timestep=DT, nonadiabatic=cfg)
+    dyn._amp_phase = torch.zeros((1, 2, 3), dtype=torch.float64)
+    dyn._amp_phase[0, 0, 0] = 1.0
+    cache = {
+        "energies": torch.tensor([[0.0, gap]], dtype=torch.float64),
+        "nac_dot": torch.tensor([[[0.0, tau], [-tau, 0.0]]], dtype=torch.float64),
+    }
+    dyn._propagate_electronic(cache, cache)
+    assert dyn.populations[0, 1].item() == pytest.approx(expected, abs=1e-12)
+    assert dyn.populations.sum().item() == pytest.approx(1.0, abs=1e-12)
+    assert dyn.substep_histogram is None
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("substep_mode", "unknown"),
+        ("propagator", "unknown"),
+        ("hop_rng", "unknown"),
+        ("substep_base", 0),
+        ("substep_base", 3.5),
+        ("substep_max", 7),
+        ("substep_eta", 0.0),
+        ("substep_eta", math.inf),
+        ("substep_trigger", math.nan),
+        ("substep_trigger", -0.1),
+        ("propagator", "triton"),
+        ("hop_rng_seed", 0.25),
+    ],
+)
+def test_invalid_engine_setting(key, value):
+    with pytest.raises(ValueError, match=key):
+        tully.TullyFSSH(tully.TullyModel.single_crossing(), nonadiabatic={key: value})
+
+
+@pytest.mark.parametrize("hop_seed", [None, 17])
+def test_counter_seed_on_repeated_runs(hop_seed):
+    options = {"hop_rng": "counter", "hop_rng_seed": hop_seed}
+    dyn = tully.TullyFSSH(tully.TullyModel.single_crossing(), nonadiabatic=options)
+    if hop_seed is None:
+        with pytest.raises(ValueError, match="hop_rng_seed"):
+            dyn.run(tully.TullyMolecule(-1.0, 0.1), steps=1)
+    for seed in (0, 23):
+        dyn.run(tully.TullyMolecule(-1.0, 0.1), steps=1, seed=seed)
+        assert dyn._hop_rng_seed == (seed if hop_seed is None else hop_seed)
+
+
+def test_explicit_triton_request_fails_on_unsupported_device(monkeypatch):
+    monkeypatch.setattr("seqm.NonadiabaticDynamics.triton_propagation_supported", lambda amp: False)
+    options = {"substep_mode": "per_trajectory", "propagator": "triton"}
+    dyn = tully.TullyFSSH(tully.TullyModel.single_crossing(), nonadiabatic=options)
+    amp, e0, e1, nd_old, nd_new = _inputs(2, nstates=2)
+    dyn._amp_phase = amp
+    with pytest.raises(RuntimeError, match="Triton"):
+        dyn._propagate_electronic({"energies": e0, "nac_dot": nd_old}, {"energies": e1, "nac_dot": nd_new})
+
+
+@pytest.mark.parametrize("field", ["e0", "e1", "nd_old", "nd_new", "nsub"])
+def test_triton_rejects_mismatched_batch_before_launch(monkeypatch, field):
+    from seqm.utils import propagation_triton
+
+    # Only the host-side shape checks run here, including on CPU-only CI.
+    monkeypatch.setattr(propagation_triton, "TRITON_AVAILABLE", True)
+    monkeypatch.setattr(propagation_triton, "_interpreting", lambda: True)
+    names = ("amp", "e0", "e1", "nd_old", "nd_new")
+    inputs = dict(zip(names, _inputs(2)))
+    inputs["nsub"] = torch.tensor([8, 17])
+    inputs[field] = inputs[field][:1]
+    with pytest.raises(ValueError, match=field):
+        propagation_triton.propagate_per_trajectory_triton(**inputs, dt_total=DT, hbar_ev_fs=HBAR_EV_FS)

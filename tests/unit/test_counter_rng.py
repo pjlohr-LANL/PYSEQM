@@ -26,7 +26,11 @@ def test_draws_are_independent_of_batch_size_order_and_membership():
 def test_seed_step_and_stream_change_the_draws():
     ids = torch.arange(4096)
     base = counter_uniform(1, ids, 0)
-    for other in (counter_uniform(2, ids, 0), counter_uniform(1, ids, 1), counter_uniform(1, ids, 0, stream=1)):
+    for other in (
+        counter_uniform(2, ids, 0),
+        counter_uniform(1, ids, 1),
+        counter_uniform(1, ids, 0, stream=1),
+    ):
         assert (other != base).float().mean() > 0.999
 
 
@@ -54,3 +58,14 @@ def test_53_bit_resolution():
     scaled = u * float(1 << 53)
     assert torch.equal(scaled, torch.round(scaled))
     assert u.dtype == torch.float64
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
+def test_uniform_draw_stays_below_one_at_maximum_bits(monkeypatch, dtype):
+    def extreme_bits(*args):
+        return torch.tensor([0, -1], dtype=torch.int64)
+
+    monkeypatch.setattr("seqm.utils.counter_rng.counter_bits", extreme_bits)
+    draws = counter_uniform(0, torch.arange(2), 0, dtype=dtype)
+    assert draws.dtype == dtype
+    assert draws.tolist() == [0.0, 1.0 - torch.finfo(dtype).eps / 2]

@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 import seqm.NonadiabaticDynamics as namd_module
@@ -11,16 +12,15 @@ class DummyNAD(NonadiabaticDynamicsBase):
     """Lightweight subclass that bypasses heavy init/ES for unit testing."""
 
     def __init__(self):
-        # Skip parent init
-        pass
+        # Initialize PyTorch's attribute bookkeeping without constructing an ES driver.
+        torch.nn.Module.__init__(self)
 
 
 class DummyFSSH(SurfaceHoppingDynamics):
     """Lightweight surface-hopping subclass for unit testing hop logic."""
 
     def __init__(self):
-        # Skip parent init
-        pass
+        torch.nn.Module.__init__(self)
 
 
 def make_dummy(nstates=2, timestep=1.0, substeps=4):
@@ -149,6 +149,38 @@ def test_hop_integral_accumulates_coupling():
     assert torch.abs(nad._hop_integral[0, 0, 1]) > 0
     assert torch.abs(nad._hop_integral[0, 1, 0]) > 0
     assert torch.allclose(nad._hop_integral[0, 0, 1], -nad._hop_integral[0, 1, 0], atol=1.0e-12)
+
+
+def test_counter_hops_follow_ids_after_same_size_reorder():
+    dyn = make_dummy_fssh(nmol=2)
+    dyn._hop_rng = "counter"
+    dyn._hop_rng_seed = 422
+    dyn._hop_step = 2
+    dyn.trajectory_ids = [11, 27]
+    dyn._hop_integral = torch.zeros((2, 2, 2), dtype=torch.float64)
+    # Separate the two draws so that exactly one trajectory attempts a hop.
+    draws = namd_module.counter_uniform(422, dyn.trajectory_ids, 2)
+    dyn._hop_integral[:, 0, 1] = draws.mean()
+    before = dyn._attempt_hop()
+    assert sorted(before.tolist()) == [-1, 1]
+    dyn.trajectory_ids = [27, 11]
+    assert torch.equal(dyn._attempt_hop(), before.flip(0))
+    dyn.trajectory_ids = None
+    assert torch.equal(dyn._trajectory_ids_on(2, "cpu"), torch.arange(2))
+
+
+@pytest.mark.parametrize("ids", [[12, 12], [1.5, 2.0], [[1, 2]], [True, False]])
+def test_counter_rejects_ambiguous_trajectory_ids(ids):
+    dyn = make_dummy_fssh(nmol=2)
+    with pytest.raises(ValueError, match="trajectory_ids"):
+        dyn.trajectory_ids = ids
+
+
+def test_counter_rejects_mismatched_trajectory_ids():
+    dyn = make_dummy_fssh(nmol=2)
+    dyn.trajectory_ids = [11, 27]
+    with pytest.raises(ValueError, match="trajectory_ids"):
+        dyn._trajectory_ids_on(3, "cpu")
 
 
 def test_nonadiabatic_compile_hook_registers_kernels(monkeypatch):
