@@ -337,8 +337,8 @@ To resume a stopped FSSH calculation:
    )
 
 Do not recreate the molecule or driver manually for a normal restart. The
-checkpoint stores the molecule, density matrix and CIS amplitudes when
-``reuse_P=True``, velocities, forces, active surfaces, electronic amplitudes,
+checkpoint stores the molecule, density matrix when ``reuse_P=True``, CIS
+amplitudes, velocities, forces, active surfaces, electronic amplitudes,
 trivial-crossing holdoff state, cached time-derivative couplings, and random
 number generator state. The restarted job continues from the saved step until
 the original total ``steps`` value is reached, appending to the same HDF5 and

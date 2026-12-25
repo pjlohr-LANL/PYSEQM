@@ -161,10 +161,13 @@ def build_fock(problem, configuration, density):
 
 
 def build_initial_density(molecule, M):
-    """Construct the standard diagonal density-matrix guess when no guess is supplied."""
+    """Construct the standard diagonal density-matrix guess when no guess is supplied.
+
+    ``M`` only sets the dtype and the device.
+    """
     nmol = molecule.nHeavy.shape[0]
     num_orbitals = 9 if molecule.has_d else 4
-    P0 = torch.zeros_like(M)
+    P0 = M.new_zeros((nmol * molecule.molsize**2, num_orbitals, num_orbitals))
     tore_z = molecule.const.tore[molecule.Z].to(dtype=P0.dtype, device=P0.device)
     heavy = molecule.Z > 1
     P0[molecule.maskd[heavy], 0, 0] = tore_z[heavy] / 4.0
