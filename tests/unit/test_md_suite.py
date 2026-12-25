@@ -178,6 +178,22 @@ def test_md_basic_batch_mixed(tmp_path, device, batch_molecule_data, method):
         _assert_md_metrics(current, expected, tol_drift=1e-2, tol_slope=1e-3)
 
 
+def test_md_independent_vector_cadences(tmp_path, device, methane_molecule_data):
+    species, coordinates = methane_molecule_data
+    params = _seqm_parameters("AM1")
+    molecule = _build_molecule(device, species, coordinates, params)
+    prefix = str(tmp_path / "md_vector_cadences")
+    output = _output_config(prefix, [0])
+    output["h5"] = {"coordinates": 2, "forces": 3}
+    md = Molecular_Dynamics_Basic(seqm_parameters=params, timestep=0.5, Temp=300.0, output=output).to(device)
+
+    _run_md(md, molecule, steps=6)
+    with h5py.File(f"{prefix}.0.h5", "r") as h5:
+        for name, expected in (("coordinates", [0, 2, 4, 6]), ("forces", [0, 3, 6])):
+            assert h5[name].attrs["n_written"] == len(expected)
+            np.testing.assert_array_equal(h5[name]["steps"], expected)
+
+
 @pytest.mark.parametrize("method", LANGEVIN_METHODS)
 def test_md_langevin_single(tmp_path, device, methane_molecule_data, method):
     species, coordinates = methane_molecule_data
