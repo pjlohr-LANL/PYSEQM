@@ -467,6 +467,28 @@ def test_md_transition_density_output(tmp_path, device, methanal_batch_data, tdm
         assert "steps" not in h5["data"]
 
 
+def test_md_hdf5_close_after_flush_error(monkeypatch, tmp_path, device, batch_molecule_data):
+    from seqm.MolecularDynamics import HDF5Writer, OutputConfig
+
+    species, coordinates = batch_molecule_data
+    params = _seqm_parameters("AM1")
+    molecule = _build_molecule(device, species, coordinates, params)
+    prefix = str(tmp_path / "md_close")
+    config = OutputConfig.from_dict(_output_config(prefix, [0, 1]))
+    writer = HDF5Writer(config, params, timestep=0.5)
+    writer.open(molecule, prefix, steps=1)
+    files = [state.h5 for state in writer._states.values()]
+
+    def fail_flush():
+        raise OSError("flush failed")
+
+    monkeypatch.setattr(files[1], "flush", fail_flush)
+    with pytest.raises(OSError, match="flush failed"):
+        writer.close()
+    assert all(not h5.id.valid for h5 in files)
+    assert not writer._states
+
+
 def test_md_mo_output_without_excited_states(tmp_path, device, methanal_batch_data):
     species, coordinates = methanal_batch_data
     params = _seqm_parameters("AM1")
