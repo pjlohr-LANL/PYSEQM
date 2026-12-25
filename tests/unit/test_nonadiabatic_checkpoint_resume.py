@@ -9,7 +9,7 @@ from seqm.Molecule import Molecule
 from seqm.NonadiabaticDynamics import SurfaceHoppingDynamics
 from seqm.seqm_functions.constants import Constants
 
-from ..reference_data import assert_allclose
+from ..reference_data import assert_allclose, assert_same_trajectory
 
 
 class _SimulatedCrash(RuntimeError):
@@ -272,3 +272,51 @@ def test_nonadiabatic_checkpoint_resume_tdc_methods(methanal_batch_data, device,
         split,
     )
     _compare_runs(continuous, resumed, steps)
+
+
+def test_nonadiabatic_resume_discards_output_after_checkpoint(
+    methanal_batch_data, device, tmp_path, monkeypatch
+):
+    """Molecule 1 terminates at step 4. The run stops in step 6, after a checkpoint at step 3."""
+    species, coordinates = methanal_batch_data
+    integrate = SurfaceHoppingDynamics._do_integrator_step
+    update_termination = SurfaceHoppingDynamics._update_termination
+    current, stop_at = [0], [None]
+
+    def step(self, i, *args, **kwargs):
+        current[0] = i + 1
+        if current[0] == stop_at[0]:
+            raise _SimulatedCrash
+        return integrate(self, i, *args, **kwargs)
+
+    def close_gap(self, molecule, energies, *args):
+        if current[0] == 4:
+            energies = energies.clone()
+            energies[1, 0] = 0.0
+        return update_termination(self, molecule, energies, *args)
+
+    monkeypatch.setattr(SurfaceHoppingDynamics, "_do_integrator_step", step)
+    monkeypatch.setattr(SurfaceHoppingDynamics, "_update_termination", close_gap)
+
+    def run(name, checkpoint_every):
+        seqm_parameters = _seqm_parameters("AM1", excited=True)
+        molecule = _build_molecule(device, species.clone(), coordinates.clone(), seqm_parameters)
+        output = _output_config(str(tmp_path / name), [0, 1, 2], checkpoint_every)
+        output["h5"].update(velocities=2, transition_density_matrices=2)
+        dyn = SurfaceHoppingDynamics(
+            seqm_parameters, timestep=0.5, Temp=300.0, output=output, initial_state=2
+        ).to(device)
+        dyn.run(molecule, steps=8, seed=0)
+
+    run("reference", 0)
+    stop_at[0] = 6
+    with pytest.raises(_SimulatedCrash):
+        run("stopped", 3)
+    with h5py.File(tmp_path / "stopped.1.h5", "r") as h5:
+        assert h5["data"].attrs["n_written"] == 4
+    stop_at[0] = None
+    SurfaceHoppingDynamics.run_from_checkpoint(str(tmp_path / "stopped.restart.pt"), device=device)
+    for mol, rows in ((0, 9), (1, 4), (2, 9)):
+        with h5py.File(tmp_path / f"stopped.{mol}.h5", "r") as h5:
+            assert h5["data/nonadiabatic"].attrs["n_written"] == rows
+        assert_same_trajectory(tmp_path / f"stopped.{mol}.h5", tmp_path / f"reference.{mol}.h5")

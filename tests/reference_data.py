@@ -2,6 +2,8 @@ import json
 import os
 from pathlib import Path
 
+import h5py
+import numpy as np
 import pytest
 import torch
 
@@ -53,3 +55,16 @@ def assert_allclose(actual, expected, rtol=1e-6, atol=1e-6):
     actual_t = torch.as_tensor(actual)
     expected_t = torch.as_tensor(expected)
     assert torch.allclose(actual_t, expected_t, rtol=rtol, atol=atol)
+
+
+def assert_same_trajectory(actual, expected):
+    """Compare every dataset and committed row count in two HDF5 trajectories."""
+    with h5py.File(actual, "r") as a, h5py.File(expected, "r") as b:
+        names, expected_names = [], []
+        a.visit(names.append)
+        b.visit(expected_names.append)
+        assert names == expected_names
+        for name in names:
+            assert a[name].attrs.get("n_written") == b[name].attrs.get("n_written"), name
+            if isinstance(b[name], h5py.Dataset):
+                np.testing.assert_allclose(a[name][()], b[name][()], rtol=1e-5, atol=1e-5, err_msg=name)
