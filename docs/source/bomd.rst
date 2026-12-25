@@ -30,8 +30,8 @@ Engines available
 - ``XL_BOMD_GLE`` — the same GLE thermostat combined with extended-Lagrangian BOMD
   (see :ref:`xl-bomd-gle`).
 
-All engines share the **same output system** (console, XYZ trajectory, and an
-HDF5 file **per molecule**) and the **same checkpoint/restart mechanism**.
+All engines share the **same output system** (console, XYZ trajectory, and
+HDF5) and the **same checkpoint/restart mechanism**.
 
 Units & conventions
 -------------------
@@ -61,17 +61,19 @@ written and how often using the ``output`` dictionary (see below).
 
 - Path: ``{prefix}.{molid}.xyz`` (e.g., ``./runs/water.0.xyz``).
 - Cadence/Writing frequency: ``output['xyz']`` (``0`` disables).
-- **Appends** across restarts (the file is not overwritten when resuming).
+- **Appends** across restarts. Frames after the checkpoint are removed first.
 - Human-readable; good for quick visualization in VMD, etc.
 
-3) HDF5 data (one file per molecule)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+3) HDF5 data (one file per molecule by default)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- Path: ``{prefix}.{molid}.h5`` (e.g., ``./runs/water.0.h5``).
+- By default, each molecule gets its own ``{prefix}.{molid}.h5`` file.
+- Set ``output['h5']['batched'] = True`` to write all selected molecules to
+  ``{prefix}.batch.h5``. Use a separate prefix for each writer.
 - Machine-friendly, structured, and **appendable** across restarts.
 - You choose **independent cadences** (steps) for writing data, coordinates, velocities, and forces.
 
-**HDF5 layout** (a dataset group exists only when its associated output is enabled):
+**Per-molecule HDF5 layout** (only enabled groups are created)
 
 - ``/atoms`` : (Natoms,) atomic numbers for the atoms in the molecule
 - ``/coordinates``:
@@ -149,13 +151,23 @@ files at the correct positions.
 - Written every ``output['checkpoint every']`` steps (``0`` disables).
 
 The checkpoint is written **atomically** (temp file + rename) after flushing
-HDF5/XYZ, so it always reflects everything that was persisted to disk up to
-that step.
+HDF5/XYZ, so the output files always reach at least the checkpoint step.
+
+Output can continue past the last checkpoint before a run stops. On restart,
+HDF5 rows and XYZ frames after the checkpoint step are discarded, because the
+resumed run recomputes them. ``n_written`` can therefore decrease. PYSEQM
+prints the last discarded HDF5 step.
+
+HDF5 blocks appending to a file whose writer was killed, for example at a job
+time limit. PYSEQM recovers it by copying its contents to a new file that
+replaces the original, which needs free space for one copy. Make sure the
+earlier job has stopped before resuming.
 
 On restart, the HDF5 writer verifies the atom identities, fixed dataset shapes,
-cadences, output options, and committed row counts before appending. Restart
-with the same MD configuration; HDF5 files created by older writer schemas
-cannot be resumed by this implementation.
+cadences, and output options before appending. Keep the same MD configuration
+and file layout. HDF5 files created by older writer schemas cannot be resumed
+by this implementation. In batched mode, each stream must also have every row
+due by the checkpoint step.
 
 Configuring outputs (details)
 -----------------------------
@@ -184,7 +196,7 @@ The ``output`` dictionary controls all output behavior. It should contain the fo
   Checkpoint cadence in steps. Use ``0`` to disable chekpointing. 
   **Default:** ``100``
 
-``'h5'`` (dict) cadences for writing to HDF5 file per molecule:
+``'h5'`` (dict) HDF5 options and output cadences
   HDF5 outputs use single-writer/multiple-reader (SWMR) mode.  They can be
   inspected while an MD run is active with
   ``h5py.File(path, 'r', libver='latest', swmr=True)``.  Use each group's
@@ -199,6 +211,13 @@ The ``output`` dictionary controls all output behavior. It should contain the fo
     At each commit, a complete prefix is published through each group's
     ``n_written`` attribute.  By default, it is at least 100 steps and no
     shorter than the earliest HDF5 output cadence.
+    Vectors and transition density matrices are compressed in blocks that match
+    the shorter of this interval and ``'checkpoint every'``, so very frequent
+    commits make files larger and slower to read.
+  - ``'batched'`` defaults to ``False``. Set it to ``True`` for one shared
+    ``<prefix>.batch.h5`` per writer. The schema changes from 2 to 3.
+    Use the same layout and ordered, unique molecule indices on restart.
+    XYZ output and checkpoint files retain their existing formats.
   - ``'write_mo'`` (bool): if ``True`` include molecular orbital info in ``/data``. **Default:** ``False``
   - ``'transition_properties'`` (bool): if ``True`` include transition dipoles and
     oscillator strengths in ``/data/excitation``. They are computed and written
@@ -588,7 +607,39 @@ References
 Reading HDF5 outputs in Python
 ------------------------------
 
-A small example using ``h5py`` to read positions and temperature:
+A batched file uses these root datasets for the ``M`` selected molecules:
+
+- ``/molid``, ``/nat``, ``/norb`` : (M,) molecule index, atom count and orbital
+  count for each column
+- ``/atoms`` : (M, max atoms) atomic numbers, padded with ``0``
+
+Each stream keeps the group and dataset names of the per-molecule layout, with
+a molecule axis after the frame axis. For example, ``/coordinates/values`` is
+(Tcoord, M, max atoms, 3). ``steps`` and ``n_written`` apply to every column,
+and ``live`` (T, M) is ``True`` while a trajectory is active.
+``/data/excitation/active_state`` and ``/data/mo/nocc`` have no frame axis.
+
+Terminated trajectories, padding and frames that were never written hold
+``NaN`` in floating-point fields and ``-1`` in integer fields. ``steps`` is
+``0`` for frames that were never written. ``NaN`` can also mark a value that was
+unavailable, such as an initial coupling. Use ``n_written`` and ``live`` to
+select frames. This example reads the first selected molecule after the writer
+closes the file.
+
+.. code-block:: python
+
+   import h5py
+
+   with h5py.File('./runs/demo.batch.h5', 'r') as f:
+       j = 0
+       molecule = f['molid'][j]
+       coord = f['coordinates']
+       count = coord.attrs['n_written']
+       live = coord['live'][:count, j]
+       steps = coord['steps'][:count][live]
+       xyz = coord['values'][:count, j, :f['nat'][j], :][live]
+
+The default per-molecule format stores positions and temperature in each molecule's file.
 
 .. code-block:: python
 

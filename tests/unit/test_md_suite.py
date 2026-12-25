@@ -1,12 +1,20 @@
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
 import pytest
 import torch
 
-from seqm.MolecularDynamics import KSA_XL_BOMD, XL_BOMD, Molecular_Dynamics_Basic, Molecular_Dynamics_Langevin
+from seqm.MolecularDynamics import (
+    KSA_XL_BOMD,
+    XL_BOMD,
+    HDF5Writer,
+    Molecular_Dynamics_Basic,
+    Molecular_Dynamics_Langevin,
+    OutputConfig,
+)
 from seqm.Molecule import Molecule
 from seqm.seqm_functions.constants import Constants
 
@@ -176,6 +184,31 @@ def test_md_basic_batch_mixed(tmp_path, device, batch_molecule_data, method):
     ref = load_or_update_reference(ref_path, metrics)
     for current, expected in zip(metrics, ref):
         _assert_md_metrics(current, expected, tol_drift=1e-2, tol_slope=1e-3)
+
+
+@pytest.mark.parametrize("cadences", [(2, 3), (np.int64(2), 3), (2.0, np.float64(3))])
+def test_md_independent_vector_cadences(tmp_path, device, methane_molecule_data, cadences):
+    species, coordinates = methane_molecule_data
+    params = _seqm_parameters("AM1")
+    molecule = _build_molecule(device, species, coordinates, params)
+    prefix = str(tmp_path / "md_vector_cadences")
+    output = _output_config(prefix, [0])
+    output["h5"] = dict(zip(("coordinates", "forces"), cadences))
+    md = Molecular_Dynamics_Basic(seqm_parameters=params, timestep=0.5, Temp=300.0, output=output).to(device)
+
+    _run_md(md, molecule, steps=6)
+    with h5py.File(f"{prefix}.0.h5", "r") as h5:
+        for name, expected in (("coordinates", [0, 2, 4, 6]), ("forces", [0, 3, 6])):
+            assert h5[name].attrs["n_written"] == len(expected)
+            np.testing.assert_array_equal(h5[name]["steps"], expected)
+
+
+@pytest.mark.parametrize("value", [2.5, float("nan"), float("inf"), "2", None])
+def test_md_rejects_vector_cadence_that_is_not_a_whole_number(value):
+    params = {**_seqm_parameters("AM1"), "elements": [0, 1, 6]}
+    output = {"molid": [0], "h5": {"coordinates": 1, "forces": value}}
+    with pytest.raises(ValueError, match=r"output\.h5\.forces must be a whole number of steps"):
+        Molecular_Dynamics_Basic(seqm_parameters=params, timestep=0.5, output=output)
 
 
 @pytest.mark.parametrize("method", LANGEVIN_METHODS)
@@ -467,6 +500,28 @@ def test_md_transition_density_output(tmp_path, device, methanal_batch_data, tdm
         assert "steps" not in h5["data"]
 
 
+def test_md_hdf5_close_after_flush_error(monkeypatch, tmp_path, device, batch_molecule_data):
+    from seqm.MolecularDynamics import HDF5Writer, OutputConfig
+
+    species, coordinates = batch_molecule_data
+    params = _seqm_parameters("AM1")
+    molecule = _build_molecule(device, species, coordinates, params)
+    prefix = str(tmp_path / "md_close")
+    config = OutputConfig.from_dict(_output_config(prefix, [0, 1]))
+    writer = HDF5Writer(config, params, timestep=0.5)
+    writer.open(molecule, prefix, steps=1)
+    files = [state.h5 for state in writer._states.values()]
+
+    def fail_flush():
+        raise OSError("flush failed")
+
+    monkeypatch.setattr(files[1], "flush", fail_flush)
+    with pytest.raises(OSError, match="flush failed"):
+        writer.close()
+    assert all(not h5.id.valid for h5 in files)
+    assert not writer._states
+
+
 def test_md_mo_output_without_excited_states(tmp_path, device, methanal_batch_data):
     species, coordinates = methanal_batch_data
     params = _seqm_parameters("AM1")
@@ -482,6 +537,49 @@ def test_md_mo_output_without_excited_states(tmp_path, device, methanal_batch_da
         gap = h5["data/mo/homo_lumo_gap"][...]
         assert gap.shape == (2, 1)
         assert np.isfinite(gap).all()
+
+
+def test_md_hdf5_commits_do_not_inflate_the_file(tmp_path):
+    steps = 1000
+    frames = torch.randn(steps + 1, 1, 5, 3, dtype=torch.float64)
+    molecule = SimpleNamespace(
+        nmol=1,
+        species=torch.tensor([[6, 1, 1, 1, 1]]),
+        norb=torch.tensor([8]),
+        nocc=torch.tensor([4]),
+        active_state=torch.tensor([0]),
+        coordinates=frames[0],
+    )
+    config = OutputConfig(molid=[0], h5_config={"coordinates": 1, "flush_every": 10})
+    with HDF5Writer(config, {}, 0.5) as writer:
+        writer.open(molecule, str(tmp_path / "md"), steps=steps, include_initial=True)
+        for step, molecule.coordinates in enumerate(frames):
+            writer.append_vectors(step, molecule)
+            if step % 10 == 0:
+                writer.flush()
+
+    path = tmp_path / "md.0.h5"
+    with h5py.File(path, "r") as h5:
+        np.testing.assert_array_equal(h5["coordinates/values"], frames[:, 0])
+    assert path.stat().st_size < 2 * frames.numpy().nbytes
+
+
+@pytest.mark.parametrize(
+    "flush_every, checkpoint_every, stride, rows",
+    [
+        (100, 0, 10, 10),
+        (100, 50, 10, 5),
+        (100, 0, 300, 1),
+        (10000, 0, 1, 1250),  # The largest even fraction of a commit that fits in 512 KiB.
+        (2003, 0, 1, 1456),  # A prime number of rows has no useful fraction.
+        (0, 0, 1, 1456),
+    ],
+)
+def test_md_hdf5_chunks_match_commits(flush_every, checkpoint_every, stride, rows):
+    config = OutputConfig(checkpoint_every=checkpoint_every, h5_config={"flush_every": flush_every})
+    writer = HDF5Writer(config, {}, 0.5)
+    assert writer._chunk_shape((50000, 15, 3), np.float64, stride) == (rows, 15, 3)
+    assert writer._chunk_shape((4, 15, 3), np.float64, stride) == (min(rows, 4), 15, 3)
 
 
 @pytest.mark.parametrize("method", LANGEVIN_METHODS)

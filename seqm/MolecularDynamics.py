@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -50,7 +52,11 @@ class OutputConfig:
     checkpoint_every: int = 0
     xyz_every: int = 0
     h5_config: Dict[str, Any] = field(default_factory=dict)
-    h5_vectors_every: Optional[int] = None
+    h5_vectors_every: int = field(init=False)
+
+    def __post_init__(self):
+        # Visit every due step even when the vector strides do not divide each other.
+        self.h5_vectors_every = math.gcd(*(n for n in self.get_h5_cadence().values() if n > 0))
 
     @classmethod
     def from_dict(cls, config: Optional[Dict] = None) -> "OutputConfig":
@@ -67,11 +73,6 @@ class OutputConfig:
             config.setdefault("xyz", dump)
             config.setdefault("h5", {}).setdefault("data", dump)
 
-        wanted_vectors = {"coordinates", "velocities", "forces"}
-        h5 = config.get("h5", {}) or {}
-        vals = [v for k, v in h5.items() if k in wanted_vectors and isinstance(v, int) and v > 0]
-        vectors_every = min(vals, default=None)
-
         return cls(
             molid=config.get("molid", [0]),
             prefix=config.get("prefix", "md"),
@@ -79,16 +80,21 @@ class OutputConfig:
             checkpoint_every=int(config.get("checkpoint every", 100)),
             xyz_every=int(config.get("xyz", 0)),
             h5_config=dict(config.get("h5", {}) or {}),
-            h5_vectors_every=vectors_every,
         )
 
     def get_h5_cadence(self) -> Dict[str, int]:
-        """Extract HDF5 writing cadences."""
-        return {
-            "coordinates": int(self.h5_config.get("coordinates", 0)),
-            "velocities": int(self.h5_config.get("velocities", 0)),
-            "forces": int(self.h5_config.get("forces", 0)),
-        }
+        """Extract the coordinate, velocity and force intervals in steps."""
+        cadence = {}
+        for name in ("coordinates", "velocities", "forces"):
+            value = self.h5_config.get(name, 0)
+            try:
+                cadence[name] = int(value)
+                valid = cadence[name] == value
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                raise ValueError(f"output.h5.{name} must be a whole number of steps, got {value!r}.")
+        return cadence
 
     def get_h5_data_every(self) -> int:
         return int(self.h5_config.get("data", 0))
@@ -111,6 +117,12 @@ class OutputConfig:
     def get_h5_write_nonadiabatic(self) -> int:
         return int(self.h5_config.get("nonadiabatic", 0))
 
+    def get_h5_batched(self) -> bool:
+        batched = self.h5_config.get("batched", False)
+        if not isinstance(batched, (bool, np.bool_)):
+            raise ValueError("output.h5.batched must be a boolean.")
+        return bool(batched)
+
     def get_h5_flush_every(self) -> int:
         cadences = (
             *self.get_h5_cadence().values(),
@@ -131,10 +143,28 @@ class _H5Track:
     steps: h5py.Dataset
     count: int = 0
     values: Optional[h5py.Dataset] = None
+    last_step: Optional[int] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.last_step = int(self.steps[self.count - 1]) if self.count else None
 
     @property
     def capacity(self) -> int:
         return int(self.steps.shape[0])
+
+    def append(self, step: int, mol: int, fields: Dict[str, Any]) -> None:
+        if self.count >= self.capacity:
+            raise RuntimeError(f"HDF5 {self.group.name} capacity exceeded for molecule {mol}.")
+        if self.last_step is not None and step <= self.last_step:
+            raise RuntimeError(
+                f"Non-increasing step for {self.group.name}: previous={self.last_step}, new={step}."
+            )
+        self.steps[self.count] = step
+        for name, value in fields.items():
+            dataset = self.values if name == "values" else self.group[name]
+            dataset[self.count] = value
+        self.count += 1
+        self.last_step = step
 
     def commit(self) -> None:
         self.group.attrs["n_written"] = np.int64(self.count)
@@ -168,11 +198,71 @@ class _H5Layout:
     vectors: Dict[str, int]
 
 
+class _H5Batch:
+    """Column order and extents of the selected trajectories in a shared file."""
+
+    def __init__(self, molecule, molid):
+        ids = np.asarray(molid)
+        self.nmol = int(molecule.nmol)
+        if (
+            ids.ndim != 1
+            or not ids.size
+            or ids.dtype.kind not in "iu"
+            or np.any(ids < 0)
+            or np.any(ids >= self.nmol)
+            or np.unique(ids).size != ids.size
+        ):
+            raise ValueError("Batched HDF5 requires unique, in-range molecule indices.")
+        self.ids = ids.astype(np.int64)
+        self.size = len(ids)
+        self.index = slice(None) if np.array_equal(ids, np.arange(self.nmol)) else self.ids
+        atoms = self.select(_to_np(molecule.species))
+        self.nat = np.count_nonzero(atoms > 0, axis=1).astype(np.int64)
+        self.norb = self.select(_to_np(molecule.norb)).reshape(self.size).astype(np.int64)
+        self.atoms = atoms[:, : self.nat.max()]
+        self.atom_padding = np.arange(self.nat.max()) >= self.nat[:, None]
+        self.orbital_padding = np.arange(self.norb.max()) >= self.norb[:, None]
+
+    def select(self, array):
+        if np.ndim(array) == 0:
+            return np.full(self.size, array)
+        return array[self.index]
+
+    def live(self, mask):
+        if mask is None:
+            return np.ones(self.size, dtype=bool)
+        mask = _to_np(mask) if torch.is_tensor(mask) else mask
+        return self.select(np.asarray(mask, dtype=bool).reshape(self.nmol))
+
+    @staticmethod
+    def missing(dtype):
+        """Value for inactive molecules, padding and unwritten frames. The live mask starts False."""
+        kind = np.dtype(dtype).kind
+        return np.nan if kind == "f" else False if kind == "b" else -1
+
+    def frame(self, live_mask, fields, padding=None):
+        """Mark inactive molecules and padding as missing, so averages cannot include them."""
+        live = self.live(live_mask)
+        frame = {"live": live}
+        for name, value in fields.items():
+            if np.ndim(value) and not (live.all() and padding is None):
+                # On the CPU these arrays can share memory with the running simulation.
+                value = np.array(value)
+                value[~live] = self.missing(value.dtype)
+                if padding is not None:
+                    np.copyto(value, self.missing(value.dtype), where=padding)
+            frame[name] = value
+        return frame
+
+
 class HDF5Writer:
     """Write fixed-size HDF5 molecular-dynamics trajectories."""
 
     _SCHEMA_VERSION = 2
     _CHUNK_TARGET_BYTES = 512 << 10
+    _BATCH_CHUNK_BYTES = 128 << 10
+    #: HDF5 chunk cache per dataset. It holds the chunks that a batched frame touches until they fill.
+    _BATCH_CACHE_BYTES = 16 << 20
 
     def __init__(self, output_config: "OutputConfig", seqm_parameters: Dict, timestep: float):
         self.config = output_config
@@ -187,10 +277,14 @@ class HDF5Writer:
         self._tdm_mode = str(output_config.get_h5_tdm_mode())
         self._write_transition_properties = bool(output_config.get_h5_transition_properties())
         self._write_nonadiabatic = int(output_config.get_h5_write_nonadiabatic())
+        self._batched = output_config.get_h5_batched()
+        self._batch: Optional[_H5Batch] = None
 
         self._steps = 0
         self._nstates = 0
         self._include_initial = False
+        self._discarded_step: Optional[int] = None
+        self._recovered_files = 0
 
     @staticmethod
     def _n_timepoints(steps: int, stride: int, include_initial: bool) -> int:
@@ -222,22 +316,49 @@ class HDF5Writer:
         mask = np.asarray(_to_np(live_mask), dtype=bool)
         yield from ((mol, state) for mol, state in self._states.items() if mask[mol])
 
-    @classmethod
-    def _chunk_shape(cls, shape: Tuple[int, ...], dtype) -> Tuple[int, ...]:
+    def _chunk_rows(self, stride: int, limit: int) -> int:
+        """Rows per chunk, at most ``limit``, chosen to match the rows of one commit.
+
+        A commit that ends inside a compressed chunk makes HDF5 write that chunk
+        again later, and SWMR mode never reuses the old space. Long chunks with
+        frequent commits can therefore make a file many times larger than its data.
+        """
+        intervals = [n for n in (self.config.get_h5_flush_every(), self.config.checkpoint_every) if n > 0]
+        if not intervals:
+            return limit
+        commit = max(1, min(intervals) // stride)
+        if commit <= limit:
+            return commit
+        return next((n for n in range(limit, limit // 2, -1) if commit % n == 0), limit)
+
+    def _chunk_shape(self, shape: Tuple[int, ...], dtype, stride: int) -> Tuple[int, ...]:
         frame_items = int(np.prod(shape[1:], dtype=np.int64)) if len(shape) > 1 else 1
         frame_bytes = max(1, frame_items * np.dtype(dtype).itemsize)
-        rows = max(1, min(shape[0], cls._CHUNK_TARGET_BYTES // frame_bytes))
-        return (rows,) + shape[1:]
+        limit = max(1, min(shape[0], self._CHUNK_TARGET_BYTES // frame_bytes))
+        return (self._chunk_rows(stride, limit),) + shape[1:]
 
-    @classmethod
+    def _batch_chunk_shape(self, shape: Tuple[int, ...], dtype, stride: int) -> Tuple[int, ...]:
+        """Chunk (frame, molecule, ...) data by slabs of molecules, so one trajectory reads quickly."""
+        item = int(np.prod(shape[2:], dtype=np.int64)) * np.dtype(dtype).itemsize
+        limit = min(shape[0], self._BATCH_CHUNK_BYTES // item, self._BATCH_CACHE_BYTES // (item * shape[1]))
+        rows = self._chunk_rows(stride, max(1, limit))
+        molecules = min(shape[1], max(1, self._BATCH_CHUNK_BYTES // (item * rows)))
+        return (rows, molecules, *shape[2:])
+
+    @staticmethod
     def _create_dataset(
-        cls, group: h5py.Group, path: str, shape: Tuple[int, ...], dtype=np.float64, *, compress: bool = False
+        group: h5py.Group,
+        path: str,
+        shape: Tuple[int, ...],
+        dtype=np.float64,
+        *,
+        compress: bool = False,
+        chunks: Optional[Tuple[int, ...]] = None,
+        fillvalue=None,
     ) -> h5py.Dataset:
-        kwargs: Dict[str, Any] = {"shape": shape, "dtype": dtype}
+        kwargs: Dict[str, Any] = {"shape": shape, "dtype": dtype, "chunks": chunks, "fillvalue": fillvalue}
         if compress:
-            kwargs.update(
-                chunks=cls._chunk_shape(shape, dtype), compression="gzip", compression_opts=1, shuffle=True
-            )
+            kwargs.update(compression="gzip", compression_opts=1, shuffle=True)
         return group.create_dataset(path, **kwargs)
 
     @staticmethod
@@ -283,6 +404,8 @@ class HDF5Writer:
             "write_mo": self._write_mo,
             "write_transition_properties": self._write_transition_properties,
         }
+        if self._batched:
+            config.update(schema=3, layout="batched")
         return json.dumps(config, sort_keys=True, separators=(",", ":"))
 
     @staticmethod
@@ -295,55 +418,38 @@ class HDF5Writer:
             raise RuntimeError(f"Invalid n_written={count} on {group.name}; capacity={capacity}.")
         return count
 
-    @classmethod
     def _new_track(
-        cls,
-        group: h5py.Group,
-        length: int,
-        stride: int,
-        values_shape: Optional[Tuple[int, ...]] = None,
-        *,
-        compress: bool = False,
+        self, group: h5py.Group, length: int, stride: int, values_shape: Optional[Tuple[int, ...]] = None
     ) -> _H5Track:
         group.attrs["stride"] = np.int64(stride)
         group.attrs["n_written"] = np.int64(0)
-        steps = cls._create_dataset(group, "steps", (length,), np.int64)
-        values = (
-            None
-            if values_shape is None
-            else cls._create_dataset(group, "values", values_shape, compress=compress)
-        )
+        steps = self._create_dataset(group, "steps", (length,), np.int64)
+        values = None
+        if values_shape is not None:
+            chunks = self._chunk_shape(values_shape, np.float64, stride)
+            values = self._create_dataset(group, "values", values_shape, compress=True, chunks=chunks)
         return _H5Track(group, steps, values=values)
 
-    @classmethod
     def _load_track(
-        cls, group: h5py.Group, length: int, stride: int, values_shape: Optional[Tuple[int, ...]] = None
+        self,
+        group: h5py.Group,
+        length: int,
+        stride: int,
+        step_offset: int,
+        values_shape: Optional[Tuple[int, ...]] = None,
     ) -> _H5Track:
         if int(group.attrs.get("stride", -1)) != stride:
             raise RuntimeError(f"Stride mismatch for {group.name}.")
-        steps = cls._require_dataset(group, "steps", (length,), np.int64)
+        steps = self._require_dataset(group, "steps", (length,), np.int64)
         values = (
-            None if values_shape is None else cls._require_dataset(group, "values", values_shape, np.float64)
+            None if values_shape is None else self._require_dataset(group, "values", values_shape, np.float64)
         )
-        return _H5Track(group, steps, cls._load_count(group), values)
-
-    @staticmethod
-    def _start_row(track: _H5Track, step: int, *, mol: int) -> int:
-        i = track.count
-        if i >= track.capacity:
-            raise RuntimeError(f"HDF5 {track.group.name} capacity exceeded for molecule {mol}.")
-        if i and step <= int(track.steps[i - 1]):
-            raise RuntimeError(
-                f"Non-increasing step for {track.group.name}: previous={int(track.steps[i - 1])}, new={step}."
-            )
-        track.steps[i] = np.int64(step)
-        return i
-
-    @classmethod
-    def _append_series(cls, track: _H5Track, step: int, value, *, mol: int) -> None:
-        i = cls._start_row(track, step, mol=mol)
-        track.values[i] = value
-        track.count = i + 1
+        # The resumed run recomputes every row after the checkpoint.
+        committed = steps[: self._load_count(group)]
+        count = int(np.searchsorted(committed, step_offset, side="right"))
+        if count < len(committed):
+            self._discarded_step = max(self._discarded_step or 0, int(committed[-1]))
+        return _H5Track(group, steps, count, values)
 
     def open(
         self,
@@ -363,6 +469,8 @@ class HDF5Writer:
         self._steps = int(steps)
         self._nstates = max(0, int(excited_states))
         self._include_initial = bool(include_initial)
+        self._discarded_step = None
+        self._recovered_files = 0
         if self._nstates == 0 and (
             self._write_tdm > 0 or self._write_transition_properties or self._write_nonadiabatic > 0
         ):
@@ -378,42 +486,175 @@ class HDF5Writer:
             )
 
         try:
-            for mol in self.config.molid:
-                nat = int(torch.sum(molecule.species[mol] > 0))
-                norb = int(molecule.norb[mol])
-                path = f"{prefix}.{mol}.h5"
-                if resume:
-                    state = self._open_resume(
-                        path, mol, molecule, nat, norb, restricted, step_offset=step_offset
-                    )
-                else:
-                    state = self._create_new(
-                        path, mol, molecule, nat, norb, restricted, layout, active_states
-                    )
-                self._states[mol] = state
+            if self._batched:
+                self._open_batch(
+                    molecule, f"{prefix}.batch.h5", restricted, active_states, resume, step_offset
+                )
+            else:
+                for mol in self.config.molid:
+                    nat = int(torch.sum(molecule.species[mol] > 0))
+                    norb = int(molecule.norb[mol])
+                    path = f"{prefix}.{mol}.h5"
+                    if resume:
+                        state = self._open_resume(
+                            path, mol, molecule, nat, norb, restricted, step_offset=step_offset
+                        )
+                    else:
+                        state = self._create_new(
+                            path, mol, molecule, nat, norb, restricted, layout, active_states
+                        )
+                    self._states[mol] = state
+            if self._recovered_files:
+                print(f"Recovered {self._recovered_files} HDF5 file(s) not closed cleanly.", flush=True)
+            if self._discarded_step is not None:
+                # Publish the shorter prefix before any row is overwritten.
+                self.flush()
+                print(
+                    f"Resuming at step {step_offset}: discarded HDF5 output "
+                    f"through step {self._discarded_step}.",
+                    flush=True,
+                )
         except BaseException:
             self._close_all()
             raise
 
+    def _open_existing(self, path: str, **options) -> h5py.File:
+        """Open a trajectory for appending, recovering it if its writer was killed."""
+        try:
+            return h5py.File(path, "r+", libver="latest", **options)
+        except OSError as exc:
+            if "h5clear" not in str(exc):
+                raise
+        # A hard kill leaves HDF5's write flags set, which blocks appending. SWMR
+        # reads still work, so copy the contents into a file without the flags.
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp_h5_", suffix=".h5")
+        os.close(tmp_fd)
+        try:
+            with h5py.File(path, "r", libver="latest", swmr=True) as source:
+                with h5py.File(tmp_path, "w", libver="latest") as target:
+                    for name, value in source.attrs.items():
+                        target.attrs[name] = value
+                    for name in source:
+                        source.copy(name, target)
+            shutil.copymode(path, tmp_path)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        self._recovered_files += 1
+        return h5py.File(path, "r+", libver="latest", **options)
+
+    def _restore_config(self, h5, path, nat, norb, restricted):
+        actual = h5.attrs.get("writer_config")
+        if isinstance(actual, bytes):
+            actual = actual.decode()
+        try:
+            self._include_initial = bool(json.loads(actual)["include_initial"])
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Invalid writer configuration in {path}.") from exc
+        if actual != self._config_signature(nat=nat, norb=norb, restricted=restricted):
+            raise RuntimeError(f"Writer configuration does not match {path}.")
+
+    def _open_batch(self, molecule, path, restricted, active_states, resume, step_offset):
+        """One file, with a shared step axis and one live mask per stream."""
+        batch = self._batch = _H5Batch(molecule, self.config.molid)
+        nat, norb = int(batch.nat.max()), int(batch.norb.max())
+        if not resume:
+            _rotate_existing(path)
+        cache = {"rdcc_nbytes": self._BATCH_CACHE_BYTES}
+        if resume:
+            h5 = self._open_existing(path, **cache)
+        else:
+            h5 = h5py.File(path, "w", libver="latest", **cache)
+        # In batched mode slot zero owns the shared file. Reuse the normal
+        # two-phase flush, checkpoint and error-cleanup paths.
+        state = self._states[0] = _MoleculeState(h5, nat, norb, restricted)
+        if resume:
+            self._restore_config(h5, path, nat, norb, restricted)
+            if not h5.attrs.get("swmr", False):
+                raise RuntimeError(f"Missing SWMR metadata in {path}.")
+        else:
+            h5.attrs["writer_config"] = self._config_signature(nat=nat, norb=norb, restricted=restricted)
+            h5.attrs["swmr"] = True
+        layout = self._layout()
+        metadata = {"molid": batch.ids, "nat": batch.nat, "norb": batch.norb, "atoms": batch.atoms}
+        if layout.data and self._write_mo:
+            nocc = batch.select(_to_np(molecule.nocc))
+            metadata["data/mo/nocc"] = nocc.reshape(batch.size).astype(np.int64) if restricted else nocc
+        for name, values in metadata.items():
+            if resume:
+                saved = self._require_dataset(h5, name, values.shape, values.dtype)
+                if not np.array_equal(saved[...], values):
+                    raise RuntimeError(f"Batched {name} does not match {path}.")
+            else:
+                h5.create_dataset(name, data=values)
+
+        def stream(name, length, stride, fields):
+            fields = {"live": ((length,), np.bool_), **fields}
+            shapes = {key: ((length, batch.size, *dims[1:]), dtype) for key, (dims, dtype) in fields.items()}
+            if resume:
+                group = self._require_group(h5, name)
+                track = self._load_track(group, length, stride, step_offset)
+                for key, (dims, dtype) in shapes.items():
+                    self._require_dataset(group, key, dims, dtype)
+                # Inactive molecules have a live mask, so every due step still has a row.
+                if track.count != self._n_timepoints(step_offset, stride, self._include_initial):
+                    raise RuntimeError(f"{name} is missing rows before checkpoint step {step_offset}.")
+            else:
+                group = h5.require_group(name)
+                track = self._new_track(group, length, stride)
+                for key, (dims, dtype) in shapes.items():
+                    self._create_dataset(
+                        group,
+                        key,
+                        dims,
+                        dtype,
+                        compress=key == "values",
+                        chunks=self._batch_chunk_shape(dims, dtype, stride),
+                        fillvalue=batch.missing(dtype),
+                    )
+            track.values = group.get("values")
+            return track
+
+        if layout.data:
+            state.data = stream(
+                "data", layout.data, self._data_every, self._data_fields(layout.data, restricted)
+            )
+            if self._nstates:
+                name = "data/excitation/active_state"
+                if resume:
+                    # This is the initial surface, which may differ at restart.
+                    self._require_dataset(h5, name, (batch.size,), np.int64)
+                else:
+                    h5.create_dataset(name, data=batch.select(_to_np(active_states)).reshape(batch.size))
+        for name, length in layout.vectors.items():
+            if length:
+                fields = {"values": ((length, nat, 3), np.float64)}
+                state.series[name] = stream(name, length, self._cadence[name], fields)
+        if layout.tdm:
+            state.series["tdm"] = stream(
+                "data/excitation/transition_density_matrices",
+                layout.tdm,
+                self._write_tdm,
+                {"values": (self._tdm_shape(layout.tdm, norb), np.float64)},
+            )
+        if layout.nonadiabatic:
+            state.nonadiabatic = stream(
+                "data/nonadiabatic",
+                layout.nonadiabatic,
+                self._write_nonadiabatic,
+                self._nonadiabatic_fields(layout.nonadiabatic),
+            )
+        h5.flush()
+        h5.swmr_mode = True
+
     def _open_resume(
         self, path: str, mol: int, molecule, nat: int, norb: int, restricted: bool, *, step_offset: int
     ) -> _MoleculeState:
-        h5 = h5py.File(path, "r+", libver="latest")
+        h5 = self._open_existing(path)
         state = _MoleculeState(h5, nat, norb, restricted)
         try:
-            actual = h5.attrs.get("writer_config")
-            if isinstance(actual, bytes):
-                actual = actual.decode()
-            try:
-                stored = json.loads(actual)
-                self._include_initial = bool(stored["include_initial"])
-            except (KeyError, TypeError, json.JSONDecodeError) as exc:
-                raise RuntimeError(f"Invalid writer configuration in {path}.") from exc
-
-            expected = self._config_signature(nat=nat, norb=norb, restricted=restricted)
-            if actual != expected:
-                raise RuntimeError(f"Writer configuration does not match {path}.")
-
+            self._restore_config(h5, path, nat, norb, restricted)
             layout = self._layout()
 
             atoms = self._require_dataset(h5, "atoms", (nat,))
@@ -425,7 +666,7 @@ class HDF5Writer:
                 raise RuntimeError(f"Data-output configuration does not match {path}.")
             if data_len:
                 gd = self._require_group(h5, "data")
-                state.data = self._load_track(gd, data_len, self._data_every)
+                state.data = self._load_track(gd, data_len, self._data_every, step_offset)
 
             for name, stride in self._cadence.items():
                 length = layout.vectors[name]
@@ -433,7 +674,9 @@ class HDF5Writer:
                     raise RuntimeError(f"Vector configuration for {name!r} does not match {path}.")
                 if length:
                     group = self._require_group(h5, name)
-                    state.series[name] = self._load_track(group, length, stride, (length, nat, 3))
+                    state.series[name] = self._load_track(
+                        group, length, stride, step_offset, (length, nat, 3)
+                    )
 
             tdm_len = layout.tdm
             tdm_path = "data/excitation/transition_density_matrices"
@@ -443,7 +686,7 @@ class HDF5Writer:
             if has_tdm:
                 group = self._require_group(h5, tdm_path)
                 state.series["tdm"] = self._load_track(
-                    group, tdm_len, self._write_tdm, self._tdm_shape(tdm_len, norb)
+                    group, tdm_len, self._write_tdm, step_offset, self._tdm_shape(tdm_len, norb)
                 )
 
             na_len = layout.nonadiabatic
@@ -453,13 +696,8 @@ class HDF5Writer:
                 raise RuntimeError(f"Nonadiabatic configuration does not match {path}.")
             if has_na:
                 group = self._require_group(h5, na_path)
-                state.nonadiabatic = self._load_track(group, na_len, self._write_nonadiabatic)
+                state.nonadiabatic = self._load_track(group, na_len, self._write_nonadiabatic, step_offset)
 
-            for track in state.tracks():
-                if track.count and int(track.steps[track.count - 1]) > step_offset:
-                    raise RuntimeError(
-                        f"{track.group.name} contains data beyond checkpoint step {step_offset}."
-                    )
             if h5.attrs.get("swmr", False):
                 h5.flush()
                 h5.swmr_mode = True
@@ -500,15 +738,13 @@ class HDF5Writer:
             for name, length in layout.vectors.items():
                 if length:
                     group = h5.create_group(name)
-                    state.series[name] = self._new_track(
-                        group, length, self._cadence[name], (length, nat, 3), compress=True
-                    )
+                    state.series[name] = self._new_track(group, length, self._cadence[name], (length, nat, 3))
 
             tdm_len = layout.tdm
             if tdm_len and self._nstates:
                 group = gd.require_group("excitation").create_group("transition_density_matrices")
                 state.series["tdm"] = self._new_track(
-                    group, tdm_len, self._write_tdm, self._tdm_shape(tdm_len, norb), compress=True
+                    group, tdm_len, self._write_tdm, self._tdm_shape(tdm_len, norb)
                 )
 
             na_len = layout.nonadiabatic
@@ -571,26 +807,69 @@ class HDF5Writer:
         )
         gap_np = _to_np(e_gap) if self._write_mo else None
 
+        batch = self._batch
+        if batch is not None:
+            fields = {
+                "thermo/T": batch.select(T_np).reshape(batch.size),
+                "thermo/Ek": batch.select(Ek_np).reshape(batch.size),
+                "thermo/Ep": batch.select(Ep_np).reshape(batch.size),
+                "properties/ground_dipole": batch.select(dipole_np),
+            }
+            if self._nstates:
+                active = batch.select(np.asarray(active_np)).reshape(batch.size).astype(np.int64)
+                cis = batch.select(cis_np)
+                e0 = batch.select(etot_np).reshape(batch.size).astype(np.result_type(etot_np, cis))
+                excited = active > 0
+                e0[excited] -= cis[excited, active[excited] - 1]
+                fields["excitation/state_energies"] = np.column_stack((e0, e0[:, None] + cis))
+                if self._write_transition_properties:
+                    fields["excitation/transition_dipole"] = batch.select(td_np)
+                    fields["excitation/oscillator_strength"] = batch.select(osc_np)
+            if self._write_mo:
+                fields["mo/homo_lumo_gap"] = batch.select(gap_np).reshape(batch.size, -1)
+            live_mask = getattr(molecule, "_trajectory_live_mask", None)
+            self._states[0].data.append(step, 0, batch.frame(live_mask, fields))
+            return
+
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
-            track = state.data
-            i = self._start_row(track, step, mol=mol)
-            gd = track.group
-            gd["thermo/T"][i], gd["thermo/Ek"][i], gd["thermo/Ep"][i] = T_np[mol], Ek_np[mol], Ep_np[mol]
-            gd["properties/ground_dipole"][i] = dipole_np[mol]
+            fields = {
+                "thermo/T": T_np[mol],
+                "thermo/Ek": Ek_np[mol],
+                "thermo/Ep": Ep_np[mol],
+                "properties/ground_dipole": dipole_np[mol],
+            }
 
             if self._nstates:
                 active = int(active_np[mol]) if np.ndim(active_np) else int(active_np)
                 e0 = etot_np[mol] - (cis_np[mol, active - 1] if active > 0 else 0.0)
-                gd["excitation/state_energies"][i] = np.r_[e0, e0 + cis_np[mol]]
+                fields["excitation/state_energies"] = np.r_[e0, e0 + cis_np[mol]]
                 if self._write_transition_properties:
-                    gd["excitation/transition_dipole"][i] = td_np[mol]
-                    gd["excitation/oscillator_strength"][i] = osc_np[mol]
+                    fields["excitation/transition_dipole"] = td_np[mol]
+                    fields["excitation/oscillator_strength"] = osc_np[mol]
 
             if self._write_mo:
-                gd["mo/homo_lumo_gap"][i] = gap_np[mol, None] if state.restricted else gap_np[mol]
-            track.count = i + 1
+                fields["mo/homo_lumo_gap"] = gap_np[mol, None] if state.restricted else gap_np[mol]
+            state.data.append(step, mol, fields)
 
     def append_tdm(self, step: int, molecule) -> None:
+        batch = self._batch
+        if batch is not None:
+            n = self._states[0].norb
+            tdm = molecule.transition_density_matrices[:, : self._nstates]
+            padding = batch.orbital_padding
+            if self._tdm_mode == "diag":
+                if tdm.ndim == 4:
+                    tdm = torch.diagonal(tdm, dim1=-2, dim2=-1)
+                tdm = tdm[:, :, :n]
+                padding = padding[:, None]
+            else:
+                tdm = tdm[:, :, :n, :n]
+                padding = padding[:, None, :, None] | padding[:, None, None, :]
+            live_mask = getattr(molecule, "_trajectory_live_mask", None)
+            fields = {"values": _to_np(tdm[batch.index])}
+            frame = batch.frame(live_mask, fields, padding if padding.any() else None)
+            self._states[0].series["tdm"].append(step, 0, frame)
+            return
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
             tdm = molecule.transition_density_matrices[mol, : self._nstates]
             if self._tdm_mode == "diag":
@@ -601,16 +880,25 @@ class HDF5Writer:
                 )
             else:
                 tdm = tdm[:, : state.norb, : state.norb]
-            self._append_series(state.series["tdm"], step, _to_np(tdm), mol=mol)
+            state.series["tdm"].append(step, mol, {"values": _to_np(tdm)})
 
     def append_vectors(self, step: int, molecule) -> None:
         names = [name for name, stride in self._cadence.items() if self._due(step, stride)]
         if not names:
             return
         arrays = {name: _to_np(getattr(molecule, "force" if name == "forces" else name)) for name in names}
+        batch = self._batch
+        if batch is not None:
+            state = self._states[0]
+            live_mask = getattr(molecule, "_trajectory_live_mask", None)
+            padding = batch.atom_padding[:, :, None] if batch.atom_padding.any() else None
+            for name in names:
+                fields = {"values": batch.select(arrays[name])[:, : state.nat]}
+                state.series[name].append(step, 0, batch.frame(live_mask, fields, padding))
+            return
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
             for name in names:
-                self._append_series(state.series[name], step, arrays[name][mol, : state.nat], mol=mol)
+                state.series[name].append(step, mol, {"values": arrays[name][mol, : state.nat]})
 
     @staticmethod
     def _amplitudes_array(amplitudes):
@@ -628,18 +916,28 @@ class HDF5Writer:
         amp_np = self._amplitudes_array(amplitudes)
         nac_np = None if nac_dot is None else np.asarray(_to_np(nac_dot))
 
+        batch = self._batch
+        if batch is not None:
+            n = self._nstates
+            fields = {
+                "active_surface": -1 if active_np is None else batch.select(active_np).reshape(batch.size),
+                "electronic_amplitudes": np.nan if amp_np is None else batch.select(amp_np),
+                "NACT": np.nan if nac_np is None else batch.select(nac_np)[:, :n, :n],
+            }
+            self._states[0].nonadiabatic.append(step, 0, batch.frame(live_mask, fields))
+            return
+
         for mol, state in self._iter_live(live_mask):
-            track = state.nonadiabatic
-            i = self._start_row(track, step, mol=mol)
-            group = track.group
-            group["active_surface"][i] = (
-                -1 if active_np is None else int(active_np[mol] if active_np.ndim else active_np)
-            )
-            group["electronic_amplitudes"][i] = (
-                np.full((self._nstates, 2), np.nan) if amp_np is None else amp_np[mol]
-            )
-            group["NACT"][i] = np.nan if nac_np is None else nac_np[mol, : self._nstates, : self._nstates]
-            track.count = i + 1
+            fields = {
+                "active_surface": -1
+                if active_np is None
+                else int(active_np[mol] if active_np.ndim else active_np),
+                "electronic_amplitudes": np.full((self._nstates, 2), np.nan)
+                if amp_np is None
+                else amp_np[mol],
+                "NACT": np.nan if nac_np is None else nac_np[mol, : self._nstates, : self._nstates],
+            }
+            state.nonadiabatic.append(step, mol, fields)
 
     def flush(self) -> None:
         """Persist values first, then publish committed row counts."""
@@ -651,6 +949,12 @@ class HDF5Writer:
             state.h5.flush()
 
     def _close_all(self):
+        # HDF5 can scan open objects across files during close. Release all tracks first.
+        for state in self._states.values():
+            state.data = None
+            state.nonadiabatic = None
+            state.series.clear()
+
         error = None
         for state in self._states.values():
             try:
@@ -658,15 +962,14 @@ class HDF5Writer:
             except BaseException as exc:
                 error = error or exc
         self._states.clear()
+        self._batch = None
         return error
 
     def close(self) -> None:
-        error = None
         try:
             self.flush()
-        except BaseException as exc:
-            error = exc
-        error = error or self._close_all()
+        finally:
+            error = self._close_all()
         if error is not None:
             raise error
 
@@ -696,7 +999,30 @@ class XYZWriter:
             xyz_fn = f"{self.config.prefix}.{mol}.xyz"
             if self.step_offset == 0:
                 _rotate_existing(xyz_fn)
+            else:
+                self._discard_after(xyz_fn, self.step_offset)
             self.files[mol] = open(xyz_fn, "a+", buffering=bufsize)
+
+    @staticmethod
+    def _discard_after(path: str, step: int):
+        """Drop frames after a checkpoint, including a frame cut short by a kill."""
+        if not os.path.exists(path):
+            return
+        with open(path, "r+b") as fh:
+            while True:
+                start = fh.tell()
+                n_atoms, comment = fh.readline(), fh.readline()
+                if not comment.endswith(b"\n"):
+                    break  # end of file, or an incomplete frame header
+                try:
+                    frame_step, n_atoms = int(comment.split()[1]), int(n_atoms)
+                except (IndexError, ValueError) as exc:
+                    raise RuntimeError(f"Unrecognized XYZ frame at byte {start} of {path}.") from exc
+                if frame_step > step:
+                    break
+                for _ in range(n_atoms):
+                    fh.readline()
+            fh.truncate(start)
 
     def write(self, step: int, molecule, Ek, L):
         """Write XYZ frame for current step."""
