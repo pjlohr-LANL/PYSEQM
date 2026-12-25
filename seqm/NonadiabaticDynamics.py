@@ -272,6 +272,8 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         self._has_terminated = False
         self._terminate_run = False
         self._reset_cis_guess = False
+        # CIS amplitudes of the last step. They fix the signs of the states in the next one.
+        self._last_cis_amp: Optional[torch.Tensor] = None
 
     def _enable_torch_compile_if_requested(self, molecule):
         was_applied = self._torch_compile_applied
@@ -431,18 +433,24 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         target_state = self._active_states + 1  # 1-based for excited-state gradients
         molecule.active_state = target_state
         esdriver_args = kwargs.pop("esdriver_args", ())
+        cis_guess = molecule.cis_amplitudes
+        if cis_guess is None:
+            # The driver gives each state the sign it has in molecule.cis_amplitudes. Without this, a
+            # state could change sign between steps, and its couplings with it.
+            molecule.cis_amplitudes = self._last_cis_amp
         try:
             self.esdriver(
                 molecule,
                 learned_parameters=learned_parameters,
                 P0=molecule.dm,
                 dm_prop="SCF",
-                cis_amp=molecule.cis_amplitudes,
+                cis_amp=cis_guess,
                 *esdriver_args,
                 **kwargs,
             )
         finally:
             molecule.active_state = old_state
+        self._last_cis_amp = molecule.cis_amplitudes
         energies = self._build_state_energies(molecule)
         # Keep step-local references; previous-step snapshots are kept in _cache_old.
         cache_new = {"energies": energies, "cis_amp": self._current_cis_amplitudes(molecule)}
@@ -1010,6 +1018,8 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             *args,
             **kwargs,
         )
+        if molecule.cis_amplitudes is not None:
+            self._last_cis_amp = molecule.cis_amplitudes
         if self._termination_enabled:
             self._coords_prev = torch.empty_like(molecule.coordinates)
         self._mark_torch_compile_step(molecule)
@@ -1127,6 +1137,8 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             molecule, steps, reuse_P, remove_com, step_done=step_done, include_forces=True
         )
         mol_ckpt = ckpt["molecules"]
+        # A restart needs the amplitudes for the signs of the states, also when reuse_P is False.
+        mol_ckpt["cis_amplitudes"] = self._tensor_cpu(self._last_cis_amp)
         if torch.is_tensor(getattr(molecule, "cis_energies", None)):
             mol_ckpt["cis_energies"] = self._tensor_cpu(molecule.cis_energies)
         ckpt.update(
