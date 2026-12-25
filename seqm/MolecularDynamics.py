@@ -222,22 +222,40 @@ class HDF5Writer:
         mask = np.asarray(_to_np(live_mask), dtype=bool)
         yield from ((mol, state) for mol, state in self._states.items() if mask[mol])
 
-    @classmethod
-    def _chunk_shape(cls, shape: Tuple[int, ...], dtype) -> Tuple[int, ...]:
+    def _chunk_rows(self, stride: int, limit: int) -> int:
+        """Rows per chunk, at most ``limit``, chosen to match the rows of one commit.
+
+        A commit that ends inside a compressed chunk makes HDF5 write that chunk
+        again later, and SWMR mode never reuses the old space. Long chunks with
+        frequent commits can therefore make a file many times larger than its data.
+        """
+        intervals = [n for n in (self.config.get_h5_flush_every(), self.config.checkpoint_every) if n > 0]
+        if not intervals:
+            return limit
+        commit = max(1, min(intervals) // stride)
+        if commit <= limit:
+            return commit
+        return next((n for n in range(limit, limit // 2, -1) if commit % n == 0), limit)
+
+    def _chunk_shape(self, shape: Tuple[int, ...], dtype, stride: int) -> Tuple[int, ...]:
         frame_items = int(np.prod(shape[1:], dtype=np.int64)) if len(shape) > 1 else 1
         frame_bytes = max(1, frame_items * np.dtype(dtype).itemsize)
-        rows = max(1, min(shape[0], cls._CHUNK_TARGET_BYTES // frame_bytes))
-        return (rows,) + shape[1:]
+        limit = max(1, min(shape[0], self._CHUNK_TARGET_BYTES // frame_bytes))
+        return (self._chunk_rows(stride, limit),) + shape[1:]
 
-    @classmethod
+    @staticmethod
     def _create_dataset(
-        cls, group: h5py.Group, path: str, shape: Tuple[int, ...], dtype=np.float64, *, compress: bool = False
+        group: h5py.Group,
+        path: str,
+        shape: Tuple[int, ...],
+        dtype=np.float64,
+        *,
+        chunks: Optional[Tuple[int, ...]] = None,
     ) -> h5py.Dataset:
+        """Create a dataset, compressed if it is chunked."""
         kwargs: Dict[str, Any] = {"shape": shape, "dtype": dtype}
-        if compress:
-            kwargs.update(
-                chunks=cls._chunk_shape(shape, dtype), compression="gzip", compression_opts=1, shuffle=True
-            )
+        if chunks is not None:
+            kwargs.update(chunks=chunks, compression="gzip", compression_opts=1, shuffle=True)
         return group.create_dataset(path, **kwargs)
 
     @staticmethod
@@ -295,24 +313,16 @@ class HDF5Writer:
             raise RuntimeError(f"Invalid n_written={count} on {group.name}; capacity={capacity}.")
         return count
 
-    @classmethod
     def _new_track(
-        cls,
-        group: h5py.Group,
-        length: int,
-        stride: int,
-        values_shape: Optional[Tuple[int, ...]] = None,
-        *,
-        compress: bool = False,
+        self, group: h5py.Group, length: int, stride: int, values_shape: Optional[Tuple[int, ...]] = None
     ) -> _H5Track:
         group.attrs["stride"] = np.int64(stride)
         group.attrs["n_written"] = np.int64(0)
-        steps = cls._create_dataset(group, "steps", (length,), np.int64)
-        values = (
-            None
-            if values_shape is None
-            else cls._create_dataset(group, "values", values_shape, compress=compress)
-        )
+        steps = self._create_dataset(group, "steps", (length,), np.int64)
+        values = None
+        if values_shape is not None:
+            chunks = self._chunk_shape(values_shape, np.float64, stride)
+            values = self._create_dataset(group, "values", values_shape, chunks=chunks)
         return _H5Track(group, steps, values=values)
 
     @classmethod
@@ -500,15 +510,13 @@ class HDF5Writer:
             for name, length in layout.vectors.items():
                 if length:
                     group = h5.create_group(name)
-                    state.series[name] = self._new_track(
-                        group, length, self._cadence[name], (length, nat, 3), compress=True
-                    )
+                    state.series[name] = self._new_track(group, length, self._cadence[name], (length, nat, 3))
 
             tdm_len = layout.tdm
             if tdm_len and self._nstates:
                 group = gd.require_group("excitation").create_group("transition_density_matrices")
                 state.series["tdm"] = self._new_track(
-                    group, tdm_len, self._write_tdm, self._tdm_shape(tdm_len, norb), compress=True
+                    group, tdm_len, self._write_tdm, self._tdm_shape(tdm_len, norb)
                 )
 
             na_len = layout.nonadiabatic
