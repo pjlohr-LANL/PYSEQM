@@ -4,7 +4,10 @@ import torch
 
 import seqm.NonadiabaticDynamics as namd_module
 from seqm.MolecularDynamics import CONSTANTS
+from seqm.Molecule import Molecule
 from seqm.NonadiabaticDynamics import NonadiabaticDynamicsBase, SurfaceHoppingDynamics
+from seqm.seqm_functions.constants import Constants
+from seqm.seqm_functions.scf_loop import build_initial_density
 
 
 class DummyNAD(NonadiabaticDynamicsBase):
@@ -123,6 +126,20 @@ def test_termination_freezes_rows_and_resets_failed_guesses(monkeypatch):
     assert nad._reset_cis_guess
     assert torch.allclose(molecule.velocities, torch.zeros_like(molecule.velocities))
     assert torch.allclose(molecule.acc, torch.zeros_like(molecule.acc))
+
+
+def test_initial_density_can_replace_the_density_after_a_failed_scf(methanal_batch_data, device):
+    species, coordinates = methanal_batch_data
+    parameters = {"method": "AM1", "scf_eps": 1.0e-6, "scf_converger": [1]}
+    molecule = Molecule(Constants().to(device), parameters, coordinates, species).to(device)
+    # Termination passes the full density matrix, the SCF its block form.
+    full = torch.ones((3, 16, 16), dtype=torch.float64, device=device)
+    blocks = torch.ones((3 * 4 * 4, 4, 4), dtype=torch.float64, device=device)
+    density = build_initial_density(molecule, full)
+    assert density.shape == full.shape
+    assert torch.equal(density, build_initial_density(molecule, blocks))
+    # Methanal has 12 valence electrons.
+    assert density.diagonal(dim1=1, dim2=2).sum(dim=1).tolist() == [12.0] * 3
 
 
 def test_rk4_preserves_norm_no_coupling():
