@@ -61,7 +61,7 @@ written and how often using the ``output`` dictionary (see below).
 
 - Path: ``{prefix}.{molid}.xyz`` (e.g., ``./runs/water.0.xyz``).
 - Cadence/Writing frequency: ``output['xyz']`` (``0`` disables).
-- **Appends** across restarts (the file is not overwritten when resuming).
+- **Appends** across restarts. Frames after the checkpoint are removed first.
 - Human-readable; good for quick visualization in VMD, etc.
 
 3) HDF5 data (one file per molecule)
@@ -149,11 +149,20 @@ files at the correct positions.
 - Written every ``output['checkpoint every']`` steps (``0`` disables).
 
 The checkpoint is written **atomically** (temp file + rename) after flushing
-HDF5/XYZ, so it always reflects everything that was persisted to disk up to
-that step.
+HDF5/XYZ, so the output files always reach at least the checkpoint step.
+
+Output can continue past the last checkpoint before a run stops. On restart,
+HDF5 rows and XYZ frames after the checkpoint step are discarded, because the
+resumed run recomputes them. ``n_written`` can therefore decrease. PYSEQM
+prints the last discarded HDF5 step.
+
+HDF5 blocks appending to a file whose writer was killed, for example at a job
+time limit. PYSEQM recovers it by copying its contents to a new file that
+replaces the original, which needs free space for one copy. Make sure the
+earlier job has stopped before resuming.
 
 On restart, the HDF5 writer verifies the atom identities, fixed dataset shapes,
-cadences, output options, and committed row counts before appending. Restart
+cadences, and output options before appending. Restart
 with the same MD configuration; HDF5 files created by older writer schemas
 cannot be resumed by this implementation.
 
