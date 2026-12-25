@@ -150,7 +150,9 @@ def _compare_runs(continuous, resumed, steps):
 
 
 @pytest.mark.parametrize("method", NONADIABATIC_METHODS)
-def test_nonadiabatic_checkpoint_resume_surface_hopping(methanal_batch_data, device, tmp_path, method):
+def test_nonadiabatic_checkpoint_resume_surface_hopping(
+    methanal_batch_data, device, tmp_path, method, monkeypatch
+):
     species, coordinates = methanal_batch_data
     seqm_parameters = _seqm_parameters(method, excited=True)
 
@@ -167,6 +169,21 @@ def test_nonadiabatic_checkpoint_resume_surface_hopping(methanal_batch_data, dev
         molid,
         steps,
     )
+
+    termination_steps, hop_steps = [], []
+    update_termination = SurfaceHoppingDynamics._update_termination
+    after_electronic_update = SurfaceHoppingDynamics._after_electronic_update
+
+    def record_termination(self, molecule, energies, coords_before, step):
+        termination_steps.append(step)
+        return update_termination(self, molecule, energies, coords_before, step)
+
+    def record_hop(self, molecule, excitation_energies, step=None):
+        hop_steps.append(step)
+        return after_electronic_update(self, molecule, excitation_energies, step)
+
+    monkeypatch.setattr(SurfaceHoppingDynamics, "_update_termination", record_termination)
+    monkeypatch.setattr(SurfaceHoppingDynamics, "_after_electronic_update", record_hop)
     resumed = _run_checkpoint_resume(
         seqm_parameters,
         device,
@@ -178,6 +195,9 @@ def test_nonadiabatic_checkpoint_resume_surface_hopping(methanal_batch_data, dev
         split,
     )
     _compare_runs(continuous, resumed, steps)
+    # Termination records completed steps. The hop callback adds one when logging an event.
+    assert termination_steps == list(range(1, steps + 1))
+    assert hop_steps == list(range(steps))
 
 
 @pytest.mark.parametrize("method", NONADIABATIC_METHODS)
