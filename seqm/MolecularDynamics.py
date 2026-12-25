@@ -51,7 +51,11 @@ class OutputConfig:
     checkpoint_every: int = 0
     xyz_every: int = 0
     h5_config: Dict[str, Any] = field(default_factory=dict)
-    h5_vectors_every: Optional[int] = None
+    h5_vectors_every: int = field(init=False)
+
+    def __post_init__(self):
+        # Visit every due step even when the vector strides do not divide each other.
+        self.h5_vectors_every = math.gcd(*(n for n in self.get_h5_cadence().values() if n > 0))
 
     @classmethod
     def from_dict(cls, config: Optional[Dict] = None) -> "OutputConfig":
@@ -68,12 +72,6 @@ class OutputConfig:
             config.setdefault("xyz", dump)
             config.setdefault("h5", {}).setdefault("data", dump)
 
-        wanted_vectors = {"coordinates", "velocities", "forces"}
-        h5 = config.get("h5", {}) or {}
-        vals = [v for k, v in h5.items() if k in wanted_vectors and isinstance(v, int) and v > 0]
-        # Visit every due step even when the vector strides do not divide each other.
-        vectors_every = math.gcd(*vals) if vals else None
-
         return cls(
             molid=config.get("molid", [0]),
             prefix=config.get("prefix", "md"),
@@ -81,16 +79,21 @@ class OutputConfig:
             checkpoint_every=int(config.get("checkpoint every", 100)),
             xyz_every=int(config.get("xyz", 0)),
             h5_config=dict(config.get("h5", {}) or {}),
-            h5_vectors_every=vectors_every,
         )
 
     def get_h5_cadence(self) -> Dict[str, int]:
-        """Extract HDF5 writing cadences."""
-        return {
-            "coordinates": int(self.h5_config.get("coordinates", 0)),
-            "velocities": int(self.h5_config.get("velocities", 0)),
-            "forces": int(self.h5_config.get("forces", 0)),
-        }
+        """Extract the coordinate, velocity and force intervals in steps."""
+        cadence = {}
+        for name in ("coordinates", "velocities", "forces"):
+            value = self.h5_config.get(name, 0)
+            try:
+                cadence[name] = int(value)
+                valid = cadence[name] == value
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                raise ValueError(f"output.h5.{name} must be a whole number of steps, got {value!r}.")
+        return cadence
 
     def get_h5_data_every(self) -> int:
         return int(self.h5_config.get("data", 0))
