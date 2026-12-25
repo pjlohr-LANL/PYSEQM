@@ -19,8 +19,8 @@ class DummyFSSH(SurfaceHoppingDynamics):
     """Lightweight surface-hopping subclass for unit testing hop logic."""
 
     def __init__(self):
-        # Skip parent init
-        pass
+        # Let monkeypatch restore attributes without constructing an electronic structure driver.
+        torch.nn.Module.__init__(self)
 
 
 def make_dummy(nstates=2, timestep=1.0, substeps=4):
