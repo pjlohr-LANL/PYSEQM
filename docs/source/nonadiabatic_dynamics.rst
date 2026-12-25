@@ -197,6 +197,9 @@ Important FSSH inputs
   Each nuclear step uses 8 to 80 electronic substeps, more when the coupling is
   large. With ``'batch_max'``, the default, every trajectory takes as many as the
   one that needs the most. With ``'per_trajectory'``, each takes only its own.
+  This also applies to the ``'overlap'`` coupling: by default the whole batch
+  falls back to ``'hamiltonian_fd'`` for a step when one trajectory needs it, and
+  with ``'per_trajectory'`` only the trajectories that need it do.
 
 ``nonadiabatic['hop_rng']``
   Source of the random numbers for hops. ``'torch'``, the default, uses the
@@ -215,13 +218,13 @@ Results that do not depend on the batch
 ---------------------------------------
 
 By default, a trajectory can change when you run it in a different batch. A
-coupling spike in one trajectory changes the substeps of all the others, and the
-hop draws depend on batch size and order. To avoid both, use
+coupling spike or an unreliable overlap in one trajectory changes how all the
+others are propagated, and the hop draws depend on batch size and order. To avoid
+this, use
 
 .. code-block:: python
 
    seqm_parameters["nonadiabatic"] = {
-       "tdc_method": "hamiltonian_fd",
        "substep_mode": "per_trajectory",
        "hop_rng": "counter",
    }
@@ -238,8 +241,6 @@ for every batch. Checkpoints store the seed and the IDs.
 
 Some differences remain:
 
-- The default ``tdc_method``, ``'overlap'``, falls back to ``'hamiltonian_fd'`` for
-  the whole batch when it fails for one trajectory. The other two methods do not.
 - Sampled initial velocities and Langevin noise use the global PyTorch generator.
 - Self-consistent calculations converge as a batch, so results agree to within
   the convergence tolerances. Small differences can grow in long trajectories.

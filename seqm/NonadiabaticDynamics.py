@@ -653,6 +653,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
 
         Returns:
           nac_dt: (nmol, nstates, nstates)
+          failed: (nmol,) mask of molecules whose orbitals or states changed too much for this method
         """
         _, _, norb, nocc = _uniform_molecule_dimensions(molecule)
         nvirt = norb - nocc
@@ -705,11 +706,9 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             Soo, Svv = S_mo[:, :nocc, :nocc], S_mo[:, nocc:, nocc:]
 
             amp_view = curr[2] if curr[0] == "cis" else curr[2][0]
-            bad_mo_overlap = _bad_weighted_mo_overlap(
+            failed = _bad_weighted_mo_overlap(
                 Soo, amp_view, 0.75, _MO_SWAP_WEIGHT_TOL, 2
             ) | _bad_weighted_mo_overlap(Svv, amp_view, 0.75, _MO_SWAP_WEIGHT_TOL, 3)
-            if bad_mo_overlap.any():
-                return None
 
             dSoo = Soo.transpose(1, 2) - Soo
             dSvv = Svv.transpose(1, 2) - Svv
@@ -734,10 +733,9 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
                 coup = coup + _mo_term_virtual(Yc_v, dSvv, nmol, nov)
                 coup = coup + _mo_term_occ(Yc_v, dSoo, nmol, nov)
 
-            if bad_diag_overlap(ov_pc, 0.75).any():
-                return None
+            failed = failed | bad_diag_overlap(ov_pc, 0.75)
 
-        return 0.25 * (coup - coup.transpose(1, 2)) / float(dt)
+        return 0.25 * (coup - coup.transpose(1, 2)) / float(dt), failed
 
     def _detect_crossings(self, cache_old, cache_new):
         # Trivial-crossing (cross==2 in NEXMD) detection (crossed states have overlap >= 0.9)
@@ -1374,14 +1372,17 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             if not self._cache_prev_cis_amp:
                 cache_new.pop("cis_amp", None)
         elif self._tdc_method == "overlap":
-            nac_dt = self._time_derivative_coupling(
+            nac_dt, failed = self._time_derivative_coupling(
                 molecule, coords_prev, mos_prev, cache_old.get("cis_amp"), cache_new.get("cis_amp"), dt
             )
-            if nac_dt is None:
-                # print("Bad previous overlap")
-                nac_dt = compute_tdc_hamiltonian_fd(
+            if failed.any():
+                fallback = compute_tdc_hamiltonian_fd(
                     self, molecule, cache_new, learned_parameters, vel_old, acc_old, validate=True
                 )
+                if self._substep_mode == "per_trajectory":
+                    nac_dt = torch.where(failed[:, None, None], fallback, nac_dt)
+                else:
+                    nac_dt = fallback
                 with torch.no_grad():
                     self._packed_overlap_prev = packone_batch(
                         overlap_matrix_current_geometry(molecule), *self._overlap_pack_spec

@@ -9,8 +9,10 @@ import pytest
 import torch
 
 from scripts.tully_surface_hopping.TullyModels import TullyFSSH, TullyModel, TullyMolecule
-from seqm.NonadiabaticDynamics import _electronic_propagation_kernel, _substep_counts
+from seqm.NonadiabaticDynamics import SurfaceHoppingDynamics, _electronic_propagation_kernel, _substep_counts
 from seqm.utils.counter_rng import _mix64, _mix_scalar, _signed, counter_uniform
+
+from .test_nonadiabatic_checkpoint_resume import _build_molecule, _seqm_parameters
 
 DT = 0.05
 
@@ -128,6 +130,48 @@ def test_trajectories_do_not_depend_on_their_batch():
     # By default the largest coupling in the batch sets every trajectory's substeps.
     shared = _run_tully(ids, hop_rng="counter")
     assert max((shared[i][1] - alone[i][1]).abs().max() for i in ids) > 1e-9
+
+
+@pytest.mark.parametrize("changed", ["orbitals", "states"])
+def test_only_trajectories_with_an_unreliable_overlap_use_the_fallback(
+    monkeypatch, device, methanal_batch_data, changed
+):
+    species, coordinates = methanal_batch_data
+    fallback = torch.tensor([[0.0, 7.0], [-7.0, 0.0]], dtype=torch.float64, device=device).repeat(3, 1, 1)
+    monkeypatch.setattr("seqm.NonadiabaticDynamics.compute_tdc_hamiltonian_fd", lambda *a, **k: fallback)
+    original = SurfaceHoppingDynamics._time_derivative_coupling
+
+    def coupling(unreliable, **options):
+        keep = 1.0 - torch.tensor(unreliable, dtype=torch.float64, device=device)[:, None, None]
+
+        def without_previous(self, molecule, coords, orbitals, amplitudes, *args):
+            if changed == "orbitals":
+                orbitals = orbitals * keep
+            else:
+                amplitudes = amplitudes * keep
+            return original(self, molecule, coords, orbitals, amplitudes, *args)
+
+        monkeypatch.setattr(SurfaceHoppingDynamics, "_time_derivative_coupling", without_previous)
+        parameters = _seqm_parameters("AM1", excited=True)
+        parameters["nonadiabatic"] = options
+        molecule = _build_molecule(device, species.clone(), coordinates.clone(), parameters)
+        dyn = SurfaceHoppingDynamics(
+            seqm_parameters=parameters,
+            timestep=0.1,
+            Temp=300.0,
+            output={"molid": [], "prefix": "unused", "print every": 0, "checkpoint every": 0},
+            initial_state=1,
+        ).to(device)
+        dyn.run(molecule, steps=1, reuse_P=True, remove_com=None, seed=0)
+        return dyn._cache_old["nac_dot"]
+
+    overlap = coupling([0, 0, 0])
+    assert ((overlap - fallback).abs().amax(dim=(1, 2)) > 1.0).all()
+    own = coupling([0, 1, 0], substep_mode="per_trajectory")
+    torch.testing.assert_close(own[1], fallback[1], rtol=0, atol=0)
+    torch.testing.assert_close(own[[0, 2]], overlap[[0, 2]], rtol=0, atol=1e-9)
+    # By default one unreliable overlap switches the whole batch.
+    torch.testing.assert_close(coupling([0, 1, 0]), fallback, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
