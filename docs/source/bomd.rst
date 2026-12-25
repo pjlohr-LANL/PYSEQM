@@ -214,6 +214,8 @@ The ``output`` dictionary controls all output behavior. It should contain the fo
   - ``'batched'`` defaults to ``False``. Set it to ``True`` for one shared
     ``<prefix>.batch.h5`` per writer. The schema changes from 2 to 3.
     Use the same layout and ordered, unique molecule indices on restart.
+    Chunks hold the rows of one commit, so a very short ``flush_every`` or
+    checkpoint cadence makes reading one trajectory slower.
     XYZ output and checkpoint files retain their existing formats.
   - ``'write_mo'`` (bool): if ``True`` include molecular orbital info in ``/data``. **Default:** ``False``
   - ``'transition_properties'`` (bool): if ``True`` include transition dipoles and
@@ -604,12 +606,24 @@ References
 Reading HDF5 outputs in Python
 ------------------------------
 
-For batched output, ``molid`` gives the selected molecule indices in column
-order. Each stream has its own committed count and shared ``steps``.
-The first two axes of time-dependent fields are frame and molecule.
-Read only live rows within the committed prefix. Ignore padding beyond
-each molecule's ``nat`` atoms or ``norb`` orbitals. This example reads the
-first selected molecule after the writer closes the file.
+A batched file uses these root datasets for the ``M`` selected molecules:
+
+- ``/molid``, ``/nat``, ``/norb`` : (M,) molecule index, atom count and orbital
+  count for each column
+- ``/atoms`` : (M, max atoms) atomic numbers, padded with ``0``
+
+Each stream keeps the group and dataset names of the per-molecule layout, with
+a molecule axis after the frame axis. For example, ``/coordinates/values`` is
+(Tcoord, M, max atoms, 3). ``steps`` and ``n_written`` apply to every column,
+and ``live`` (T, M) is ``True`` while a trajectory is active.
+``/data/excitation/active_state`` and ``/data/mo/nocc`` have no frame axis.
+
+Terminated trajectories, padding and frames that were never written hold
+``NaN`` in floating-point fields and ``-1`` in integer fields. ``steps`` is
+``0`` for frames that were never written. ``NaN`` can also mark a value that was
+unavailable, such as an initial coupling. Use ``n_written`` and ``live`` to
+select frames. This example reads the first selected molecule after the writer
+closes the file.
 
 .. code-block:: python
 

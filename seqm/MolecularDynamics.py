@@ -217,6 +217,8 @@ class _H5Batch:
         self.nat = np.count_nonzero(atoms > 0, axis=1).astype(np.int64)
         self.norb = self.select(_to_np(molecule.norb)).reshape(self.size).astype(np.int64)
         self.atoms = atoms[:, : self.nat.max()]
+        self.atom_padding = np.arange(self.nat.max()) >= self.nat[:, None]
+        self.orbital_padding = np.arange(self.norb.max()) >= self.norb[:, None]
 
     def select(self, array):
         if np.ndim(array) == 0:
@@ -229,12 +231,35 @@ class _H5Batch:
         mask = _to_np(mask) if torch.is_tensor(mask) else mask
         return self.select(np.asarray(mask, dtype=bool).reshape(self.nmol))
 
+    @staticmethod
+    def missing(dtype):
+        """Value for inactive molecules, padding and unwritten frames. The live mask starts False."""
+        kind = np.dtype(dtype).kind
+        return np.nan if kind == "f" else False if kind == "b" else -1
+
+    def frame(self, live_mask, fields, padding=None):
+        """Mark inactive molecules and padding as missing, so averages cannot include them."""
+        live = self.live(live_mask)
+        frame = {"live": live}
+        for name, value in fields.items():
+            if np.ndim(value) and not (live.all() and padding is None):
+                # On the CPU these arrays can share memory with the running simulation.
+                value = np.array(value)
+                value[~live] = self.missing(value.dtype)
+                if padding is not None:
+                    np.copyto(value, self.missing(value.dtype), where=padding)
+            frame[name] = value
+        return frame
+
 
 class HDF5Writer:
     """Write fixed-size HDF5 molecular-dynamics trajectories."""
 
     _SCHEMA_VERSION = 2
     _CHUNK_TARGET_BYTES = 512 << 10
+    _BATCH_CHUNK_BYTES = 128 << 10
+    #: HDF5 chunk cache per dataset. It holds the chunks that a batched frame touches until they fill.
+    _BATCH_CACHE_BYTES = 16 << 20
 
     def __init__(self, output_config: "OutputConfig", seqm_parameters: Dict, timestep: float):
         self.config = output_config
@@ -292,21 +317,45 @@ class HDF5Writer:
     def _chunk_shape(cls, shape: Tuple[int, ...], dtype) -> Tuple[int, ...]:
         frame_items = int(np.prod(shape[1:], dtype=np.int64)) if len(shape) > 1 else 1
         frame_bytes = max(1, frame_items * np.dtype(dtype).itemsize)
-        if frame_bytes > 1 << 30:
-            # A full batch of transition matrices can exceed HDF5's chunk
-            # limit even for a single frame. Split outer dimensions first.
-            return (1, *cls._chunk_shape(shape[1:], dtype))
         rows = max(1, min(shape[0], cls._CHUNK_TARGET_BYTES // frame_bytes))
         return (rows,) + shape[1:]
 
+    def _batch_chunk_shape(self, shape: Tuple[int, ...], dtype, stride: int) -> Tuple[int, ...]:
+        """Chunk (frame, molecule, ...) data by commit in time and by slabs of molecules.
+
+        Reading one trajectory then decompresses only its slab. A commit that splits
+        a chunk makes HDF5 write that chunk again, and SWMR mode never reuses the old
+        space, so a chunk holds one commit or an even fraction of it.
+        """
+        item = int(np.prod(shape[2:], dtype=np.int64)) * np.dtype(dtype).itemsize
+        intervals = (self.config.get_h5_flush_every(), self.config.checkpoint_every)
+        commit = max(1, min((n for n in intervals if n > 0), default=self._steps) // stride)
+        limit = min(
+            commit, shape[0], self._BATCH_CHUNK_BYTES // item, self._BATCH_CACHE_BYTES // (item * shape[1])
+        )
+        rows = next(n for n in range(max(1, limit), 0, -1) if commit % n == 0)
+        molecules = min(shape[1], max(1, self._BATCH_CHUNK_BYTES // (item * rows)))
+        return (rows, molecules, *shape[2:])
+
     @classmethod
     def _create_dataset(
-        cls, group: h5py.Group, path: str, shape: Tuple[int, ...], dtype=np.float64, *, compress: bool = False
+        cls,
+        group: h5py.Group,
+        path: str,
+        shape: Tuple[int, ...],
+        dtype=np.float64,
+        *,
+        compress: bool = False,
+        chunks: Optional[Tuple[int, ...]] = None,
+        fillvalue=None,
     ) -> h5py.Dataset:
-        kwargs: Dict[str, Any] = {"shape": shape, "dtype": dtype}
+        kwargs: Dict[str, Any] = {"shape": shape, "dtype": dtype, "chunks": chunks, "fillvalue": fillvalue}
         if compress:
             kwargs.update(
-                chunks=cls._chunk_shape(shape, dtype), compression="gzip", compression_opts=1, shuffle=True
+                chunks=chunks or cls._chunk_shape(shape, dtype),
+                compression="gzip",
+                compression_opts=1,
+                shuffle=True,
             )
         return group.create_dataset(path, **kwargs)
 
@@ -475,10 +524,10 @@ class HDF5Writer:
             self._close_all()
             raise
 
-    def _open_existing(self, path: str) -> h5py.File:
+    def _open_existing(self, path: str, **options) -> h5py.File:
         """Open a trajectory for appending, recovering it if its writer was killed."""
         try:
-            return h5py.File(path, "r+", libver="latest")
+            return h5py.File(path, "r+", libver="latest", **options)
         except OSError as exc:
             if "h5clear" not in str(exc):
                 raise
@@ -499,7 +548,7 @@ class HDF5Writer:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
         self._recovered_files += 1
-        return h5py.File(path, "r+", libver="latest")
+        return h5py.File(path, "r+", libver="latest", **options)
 
     def _restore_config(self, h5, path, nat, norb, restricted):
         actual = h5.attrs.get("writer_config")
@@ -518,7 +567,11 @@ class HDF5Writer:
         nat, norb = int(batch.nat.max()), int(batch.norb.max())
         if not resume:
             _rotate_existing(path)
-        h5 = self._open_existing(path) if resume else h5py.File(path, "w", libver="latest")
+        cache = {"rdcc_nbytes": self._BATCH_CACHE_BYTES}
+        if resume:
+            h5 = self._open_existing(path, **cache)
+        else:
+            h5 = h5py.File(path, "w", libver="latest", **cache)
         # In batched mode slot zero owns the shared file. Reuse the normal
         # two-phase flush, checkpoint and error-cleanup paths.
         state = self._states[0] = _MoleculeState(h5, nat, norb, restricted)
@@ -542,23 +595,31 @@ class HDF5Writer:
             else:
                 h5.create_dataset(name, data=values)
 
-        def stream(name, length, stride, fields=None, shape=None):
-            definitions = {"live": ((length, batch.size), np.bool_)}
-            for key, (dims, dtype) in (fields or {}).items():
-                definitions[key] = ((length, batch.size, *dims[1:]), dtype)
-            values_shape = (length, batch.size, *shape) if shape is not None else None
+        def stream(name, length, stride, fields):
+            fields = {"live": ((length,), np.bool_), **fields}
+            shapes = {key: ((length, batch.size, *dims[1:]), dtype) for key, (dims, dtype) in fields.items()}
             if resume:
                 group = self._require_group(h5, name)
-                track = self._load_track(group, length, stride, step_offset, values_shape)
-                for key, (dims, dtype) in definitions.items():
+                track = self._load_track(group, length, stride, step_offset)
+                for key, (dims, dtype) in shapes.items():
                     self._require_dataset(group, key, dims, dtype)
                 # Inactive molecules have a live mask, so every due step still has a row.
                 if track.count != self._n_timepoints(step_offset, stride, self._include_initial):
                     raise RuntimeError(f"{name} is missing rows before checkpoint step {step_offset}.")
             else:
                 group = h5.require_group(name)
-                track = self._new_track(group, length, stride, values_shape, compress=shape is not None)
-                self._create_fields(group, definitions)
+                track = self._new_track(group, length, stride)
+                for key, (dims, dtype) in shapes.items():
+                    self._create_dataset(
+                        group,
+                        key,
+                        dims,
+                        dtype,
+                        compress=key == "values",
+                        chunks=self._batch_chunk_shape(dims, dtype, stride),
+                        fillvalue=batch.missing(dtype),
+                    )
+            track.values = group.get("values")
             return track
 
         if layout.data:
@@ -574,13 +635,14 @@ class HDF5Writer:
                     h5.create_dataset(name, data=batch.select(_to_np(active_states)).reshape(batch.size))
         for name, length in layout.vectors.items():
             if length:
-                state.series[name] = stream(name, length, self._cadence[name], shape=(nat, 3))
+                fields = {"values": ((length, nat, 3), np.float64)}
+                state.series[name] = stream(name, length, self._cadence[name], fields)
         if layout.tdm:
             state.series["tdm"] = stream(
                 "data/excitation/transition_density_matrices",
                 layout.tdm,
                 self._write_tdm,
-                shape=self._tdm_shape(layout.tdm, norb)[1:],
+                {"values": (self._tdm_shape(layout.tdm, norb), np.float64)},
             )
         if layout.nonadiabatic:
             state.nonadiabatic = stream(
@@ -755,10 +817,7 @@ class HDF5Writer:
 
         batch = self._batch
         if batch is not None:
-            state = self._states[0]
-            live = batch.live(getattr(molecule, "_trajectory_live_mask", None))
             fields = {
-                "live": live,
                 "thermo/T": batch.select(T_np).reshape(batch.size),
                 "thermo/Ek": batch.select(Ek_np).reshape(batch.size),
                 "thermo/Ep": batch.select(Ep_np).reshape(batch.size),
@@ -768,7 +827,7 @@ class HDF5Writer:
                 active = batch.select(np.asarray(active_np)).reshape(batch.size).astype(np.int64)
                 cis = batch.select(cis_np)
                 e0 = batch.select(etot_np).reshape(batch.size).astype(np.result_type(etot_np, cis))
-                excited = live & (active > 0)
+                excited = active > 0
                 e0[excited] -= cis[excited, active[excited] - 1]
                 fields["excitation/state_energies"] = np.column_stack((e0, e0[:, None] + cis))
                 if self._write_transition_properties:
@@ -776,7 +835,8 @@ class HDF5Writer:
                     fields["excitation/oscillator_strength"] = batch.select(osc_np)
             if self._write_mo:
                 fields["mo/homo_lumo_gap"] = batch.select(gap_np).reshape(batch.size, -1)
-            state.data.append(step, 0, fields)
+            live_mask = getattr(molecule, "_trajectory_live_mask", None)
+            self._states[0].data.append(step, 0, batch.frame(live_mask, fields))
             return
 
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
@@ -802,17 +862,21 @@ class HDF5Writer:
     def append_tdm(self, step: int, molecule) -> None:
         batch = self._batch
         if batch is not None:
-            state = self._states[0]
-            n = state.norb
+            n = self._states[0].norb
             tdm = molecule.transition_density_matrices[:, : self._nstates]
+            padding = batch.orbital_padding
             if self._tdm_mode == "diag":
                 if tdm.ndim == 4:
                     tdm = torch.diagonal(tdm, dim1=-2, dim2=-1)
                 tdm = tdm[:, :, :n]
+                padding = padding[:, None]
             else:
                 tdm = tdm[:, :, :n, :n]
-            live = batch.live(getattr(molecule, "_trajectory_live_mask", None))
-            state.series["tdm"].append(step, 0, {"live": live, "values": _to_np(tdm[batch.index])})
+                padding = padding[:, None, :, None] | padding[:, None, None, :]
+            live_mask = getattr(molecule, "_trajectory_live_mask", None)
+            fields = {"values": _to_np(tdm[batch.index])}
+            frame = batch.frame(live_mask, fields, padding if padding.any() else None)
+            self._states[0].series["tdm"].append(step, 0, frame)
             return
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
             tdm = molecule.transition_density_matrices[mol, : self._nstates]
@@ -834,10 +898,11 @@ class HDF5Writer:
         batch = self._batch
         if batch is not None:
             state = self._states[0]
-            live = batch.live(getattr(molecule, "_trajectory_live_mask", None))
+            live_mask = getattr(molecule, "_trajectory_live_mask", None)
+            padding = batch.atom_padding[:, :, None] if batch.atom_padding.any() else None
             for name in names:
-                values = batch.select(arrays[name])[:, : state.nat]
-                state.series[name].append(step, 0, {"live": live, "values": values})
+                fields = {"values": batch.select(arrays[name])[:, : state.nat]}
+                state.series[name].append(step, 0, batch.frame(live_mask, fields, padding))
             return
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
             for name in names:
@@ -863,12 +928,11 @@ class HDF5Writer:
         if batch is not None:
             n = self._nstates
             fields = {
-                "live": batch.live(live_mask),
                 "active_surface": -1 if active_np is None else batch.select(active_np).reshape(batch.size),
                 "electronic_amplitudes": np.nan if amp_np is None else batch.select(amp_np),
                 "NACT": np.nan if nac_np is None else batch.select(nac_np)[:, :n, :n],
             }
-            self._states[0].nonadiabatic.append(step, 0, fields)
+            self._states[0].nonadiabatic.append(step, 0, batch.frame(live_mask, fields))
             return
 
         for mol, state in self._iter_live(live_mask):

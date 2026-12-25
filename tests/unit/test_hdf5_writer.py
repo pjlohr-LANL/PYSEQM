@@ -173,8 +173,94 @@ def test_batched_resume_checks_columns_and_missing_rows(tmp_path):
         writer.open(mol, prefix, steps=6, resume=True, step_offset=2)
 
 
-def test_large_batched_tdm_chunk():
-    shape = (2, 1024, 6, 300, 300)
-    chunk = HDF5Writer._chunk_shape(shape, np.float64)
-    assert chunk[1] < shape[1] and chunk[2:] == shape[2:]
-    assert 0 < np.prod(chunk) * 8 < 2**32
+def _assert_missing(values, name):
+    assert values.size, name
+    assert np.isnan(values).all() if values.dtype.kind == "f" else (values == -1).all(), name
+
+
+@pytest.mark.parametrize("mode", ["full", "diag"])
+def test_batched_marks_inactive_molecules_and_padding_as_missing(tmp_path, mode):
+    # Molecule 2 (column 0) terminates at step 4. It has one atom and one orbital, molecule 0 has two and three.
+    _write_snapshots(tmp_path / "traj", transition_density_matrices_mode=mode, batched=True)
+    tdm = "data/excitation/transition_density_matrices"
+    static = {"atoms", "data/excitation/active_state", "data/mo/nocc"}
+    checked = []
+
+    def check(name, dataset):
+        if (
+            not isinstance(dataset, h5py.Dataset)
+            or dataset.ndim < 2
+            or name.endswith("live")
+            or name in static
+        ):
+            return
+        stream = next(s for s in (tdm, "data/nonadiabatic", name.split("/")[0]) if name.startswith(s))
+        live = dataset.file[stream]["live"][:]
+        _assert_missing(dataset[:][~live], name)
+        if name != "data/nonadiabatic/NACT":  # Unavailable at step 0.
+            rows = dataset[:, 1][live[:, 1]]
+            assert len(rows) and np.isfinite(rows.reshape(len(rows), -1)[:, 0]).all(), name
+        checked.append(name)
+
+    with h5py.File(tmp_path / "traj.batch.h5") as h5:
+        h5.visititems(check)
+        assert len(checked) == 15
+        for name in ("coordinates", "velocities", "forces"):
+            _assert_missing(h5[name]["values"][:, 0, 1:], name)
+        values = h5[tdm]["values"][0, 0]
+        assert np.isfinite(values[:, 0]).all() if mode == "diag" else np.isfinite(values[:, 0, 0]).all()
+        _assert_missing(values[:, 1:], tdm)
+        if mode == "full":
+            _assert_missing(values[:, :, 1:], tdm)
+
+
+def test_batched_frames_never_written_read_as_missing(tmp_path):
+    with _writer(batched=True, data=1) as writer:
+        writer.open(_molecules(), str(tmp_path / "traj"), steps=4, include_initial=True)
+        writer.append_vectors(0, _molecules())
+    with h5py.File(tmp_path / "traj.batch.h5") as h5:
+        assert not h5["coordinates/live"][1:].any()
+        _assert_missing(h5["coordinates/values"][1:], "coordinates")
+        _assert_missing(h5["data/thermo/Ep"][:], "Ep")
+
+
+def test_batched_output_does_not_modify_the_simulation(tmp_path):
+    # With every molecule selected in order, CPU output arrays share memory with the simulation.
+    mol = _molecules()
+    mol._trajectory_live_mask = torch.tensor([True, False, True])
+    before = {name: value.clone() for name, value in vars(mol).items() if torch.is_tensor(value)}
+    amplitudes = torch.ones(3, 2, dtype=torch.complex128)
+    nac = torch.ones(3, 2, 2)
+    options = {"data": 1, "velocities": 1, "forces": 1, "nonadiabatic": 1, "transition_density_matrices": 1}
+    with _writer(molid=(0, 1, 2), batched=True, transition_properties=True, **options) as writer:
+        writer.open(mol, str(tmp_path / "traj"), steps=1, excited_states=2, include_initial=True)
+        writer.append_data(0, mol, mol.Etot, mol.Etot, mol.Etot, None)
+        writer.append_vectors(0, mol)
+        writer.append_tdm(0, mol)
+        writer.append_nonadiabatic(0, mol.active_state, amplitudes, nac, mol._trajectory_live_mask)
+    for name, value in before.items():
+        assert torch.equal(getattr(mol, name), value), name
+    assert (amplitudes == 1).all() and (nac == 1).all()
+
+
+@pytest.mark.parametrize("stride", [1, 10, 1000])
+@pytest.mark.parametrize("molecules", [1, 64, 1024, 20000])
+@pytest.mark.parametrize("item", [(), (15, 3), (5, 161, 161), (5, 300, 300)])
+def test_batched_chunks_hold_part_of_a_commit_and_fit_the_cache(stride, molecules, item):
+    writer = _writer(batched=True, flush_every=100)
+    chunk = writer._batch_chunk_shape((500, molecules, *item), np.float64, stride)
+    entry = 8 * int(np.prod(item, dtype=np.int64))
+    assert chunk[2:] == item and 1 <= chunk[1] <= molecules
+    assert max(1, 100 // stride) % chunk[0] == 0
+    assert chunk[0] * chunk[1] * entry <= max(entry, writer._BATCH_CHUNK_BYTES)
+    # A frame is appended to every chunk in its block, which must stay cached until complete.
+    assert chunk[0] == 1 or chunk[0] * molecules * entry <= writer._BATCH_CACHE_BYTES
+
+
+def test_batched_chunk_cache_applies_when_writing_and_resuming(tmp_path):
+    prefix = str(tmp_path / "traj")
+    for resume in (False, True):
+        with _writer(batched=True) as writer:
+            writer.open(_molecules(), prefix, steps=4, resume=resume)
+            dataset = writer._states[0].series["coordinates"].values
+            assert dataset.id.get_access_plist().get_chunk_cache()[1] == writer._BATCH_CACHE_BYTES
