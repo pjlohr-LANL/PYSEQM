@@ -421,6 +421,19 @@ def test_md_excited_basic_batch(tmp_path, device, methanal_batch_data, method):
         _assert_md_metrics(current, expected, tol_drift=5e-2, tol_slope=5e-2)
 
 
+def test_md_hdf5_two_state_amplitudes():
+    from seqm.MolecularDynamics import HDF5Writer
+
+    real = np.array([[1.0, 0.0], [0.6, -0.8]])
+    expected = np.stack((real, np.zeros_like(real)), axis=-1)
+    np.testing.assert_array_equal(HDF5Writer._amplitudes_array(real), expected)
+
+    amplitudes = torch.tensor([[0.6 + 0.8j, 0.0], [0.0, 0.8 - 0.6j]])
+    packed = torch.view_as_real(amplitudes).numpy()
+    np.testing.assert_array_equal(HDF5Writer._amplitudes_array(amplitudes), packed)
+    np.testing.assert_array_equal(HDF5Writer._amplitudes_array(packed), packed)
+
+
 @pytest.mark.parametrize("method", AM1_AND_OM2_METHODS)
 def test_md_excited_transition_properties_opt_in(tmp_path, device, methanal_batch_data, method):
     species, coordinates = methanal_batch_data

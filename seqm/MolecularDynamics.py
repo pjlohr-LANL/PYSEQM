@@ -619,9 +619,9 @@ class HDF5Writer:
         array = np.asarray(_to_np(amplitudes) if torch.is_tensor(amplitudes) else amplitudes)
         if np.iscomplexobj(array):
             return np.stack((array.real, array.imag), axis=-1)
-        return (
-            array if array.ndim and array.shape[-1] == 2 else np.stack((array, np.zeros_like(array)), axis=-1)
-        )
+        if array.ndim == 3 and array.shape[-1] == 2:
+            return array
+        return np.stack((array, np.zeros_like(array)), axis=-1)
 
     def append_nonadiabatic(self, step: int, active_states, amplitudes, nac_dot, live_mask=None) -> None:
         active_np = None if active_states is None else np.asarray(_to_np(active_states))
