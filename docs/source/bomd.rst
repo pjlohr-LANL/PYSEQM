@@ -199,6 +199,9 @@ The ``output`` dictionary controls all output behavior. It should contain the fo
     At each commit, a complete prefix is published through each group's
     ``n_written`` attribute.  By default, it is at least 100 steps and no
     shorter than the earliest HDF5 output cadence.
+    Vectors and transition density matrices are compressed in blocks that match
+    the shorter of this interval and ``'checkpoint every'``, so very frequent
+    commits make files larger and slower to read.
   - ``'write_mo'`` (bool): if ``True`` include molecular orbital info in ``/data``. **Default:** ``False``
   - ``'transition_properties'`` (bool): if ``True`` include transition dipoles and
     oscillator strengths in ``/data/excitation``. They are computed and written
