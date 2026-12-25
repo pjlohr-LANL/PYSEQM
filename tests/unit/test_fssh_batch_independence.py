@@ -56,9 +56,9 @@ def test_largest_counter_draw_is_below_one(monkeypatch, dtype):
 
 
 def test_substep_counts_follow_each_trajectory():
-    # chi = dt * coupling, then min(8 + ceil((chi - 1) / 0.25), 80) above chi = 1.
+    # chi = dt * coupling, then min(8 + ceil((chi - 1) / 0.25), 10000) above chi = 1.
     chi = torch.tensor([0.5, 1.0, 1.1, 1.5, 3.0, 100.0, math.inf, math.nan], dtype=torch.float64)
-    expected = [8, 8, 9, 10, 16, 80, 80, 80]
+    expected = [8, 8, 9, 10, 16, 404, 10000, 10000]
     coupling = torch.zeros(8, 2, 2, dtype=torch.float64)
     coupling[:, 0, 1] = chi / DT
     zero = torch.zeros_like(coupling)
@@ -67,7 +67,7 @@ def test_substep_counts_follow_each_trajectory():
     # The change over the step counts too: 0.8 to -0.8 is a jump of 1.6.
     assert _substep_counts(coupling[:1] * 1.6, coupling[:1] * -1.6, DT).tolist() == [11]
     live = torch.arange(8) != 5
-    assert _substep_counts(coupling, zero, DT, live).tolist() == [8, 8, 9, 10, 16, 8, 80, 80]
+    assert _substep_counts(coupling, zero, DT, live).tolist() == [8, 8, 9, 10, 16, 8, 10000, 10000]
 
 
 def test_batched_propagation_matches_one_trajectory_at_a_time():

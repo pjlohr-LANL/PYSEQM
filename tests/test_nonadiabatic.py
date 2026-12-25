@@ -1,5 +1,7 @@
+import math
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 import seqm.NonadiabaticDynamics as namd_module
@@ -50,6 +52,7 @@ def make_dummy(nstates=2, timestep=1.0, substeps=4):
     nad.prev_state = torch.full((1,), -1, dtype=torch.long)
     nad._termination_enabled = False
     nad._terminated_mask = None
+    nad._batch_independent = False
     return nad
 
 
@@ -152,6 +155,47 @@ def test_rk4_preserves_norm_no_coupling():
     assert torch.allclose(pop.sum(), torch.tensor(1.0, dtype=pop.dtype), atol=1e-12)
     # With zero NAC, populations should remain on state 0
     assert torch.allclose(pop[0, 0], torch.tensor(1.0, dtype=pop.dtype), atol=1e-6)
+
+
+@pytest.mark.parametrize("batch_independent", [False, True])
+@pytest.mark.parametrize("coupling", [2.0e3, 6.9e3])
+def test_populations_stay_correct_when_the_coupling_spikes(coupling, batch_independent):
+    # The states have the same energy, so a coupling that grows linearly from zero rotates one into the
+    # other by the angle dt * coupling / 2.
+    nad = make_dummy(nstates=2, timestep=0.05, substeps=None)
+    nad._batch_independent = batch_independent
+    zero = torch.zeros((1, 2, 2), dtype=torch.float64)
+    spike = torch.tensor([[[0.0, coupling], [-coupling, 0.0]]], dtype=torch.float64)
+    energies = torch.ones((1, 2), dtype=torch.float64)
+
+    nad._propagate_electronic(
+        {"energies": energies, "nac_dot": zero}, {"energies": energies, "nac_dot": spike}
+    )
+
+    angle = 0.05 * coupling / 2
+    expected = torch.tensor([[math.cos(angle) ** 2, math.sin(angle) ** 2]], dtype=torch.float64)
+    assert torch.allclose(nad.populations, expected, rtol=0, atol=3e-3)
+
+
+@pytest.mark.parametrize("coupling", [6.9e3, math.nan])
+def test_lost_populations_stop_the_run_and_name_the_trajectory(monkeypatch, coupling):
+    monkeypatch.setattr(namd_module, "_SUBSTEP_MAX", 80)
+    nad = make_dummy(nstates=2, timestep=0.05, substeps=None)
+    nad._amp_phase = nad._amp_phase.repeat(3, 1, 1)
+    before = nad._amp_phase.clone()
+    nac_dot = torch.zeros((3, 2, 2), dtype=torch.float64)
+    nac_dot[1, 0, 1], nac_dot[1, 1, 0] = coupling, -coupling
+    cache = {"energies": torch.ones((3, 2), dtype=torch.float64), "nac_dot": nac_dot}
+
+    with pytest.raises(RuntimeError, match=r"trajectories \[1\] .* 80 electronic substeps"):
+        nad._propagate_electronic(cache, cache)
+    assert torch.equal(nad._amp_phase, before)
+
+    # A trajectory that has already stopped is ignored.
+    nad._termination_enabled = nad._has_terminated = True
+    nad._live_mask_cache = torch.tensor([True, False, True])
+    nad._propagate_electronic(cache, cache)
+    assert torch.equal(nad._amp_phase[1], before[1])
 
 
 def test_hop_integral_accumulates_coupling():

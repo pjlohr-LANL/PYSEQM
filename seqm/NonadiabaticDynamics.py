@@ -24,11 +24,14 @@ from .seqm_functions.scf_loop import build_initial_density
 HBAR_EV_FS = 0.6582119514  # Planck's constant (reduced) in eV·fs
 _electronic_propagation_dispatch = None
 
-# Adaptive rule for the number of RK4 substeps in one nuclear step.
+# Adaptive rule for the number of RK4 substeps in one nuclear step. It reaches the limit when
+# dt * |coupling| is about 2500, for example when two states are almost degenerate.
 _SUBSTEP_BASE = 8
-_SUBSTEP_MAX = 80
+_SUBSTEP_MAX = 10_000
 _SUBSTEP_TRIGGER = 1.0
 _SUBSTEP_ETA = 0.25
+# Largest change allowed in the sum of a trajectory's populations over one nuclear step.
+_POPULATION_TOLERANCE = 0.01
 
 _TERM_S0_S1_GAP = 1
 _TERM_SCF_FAILED = 2
@@ -932,6 +935,8 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             propagate = _electronic_propagation_kernel
         args = (amp, e0, e1, nd_old, nd_new, eye, float(dt_total), nsub)
         amp_new, hop_int = propagate(*args) if row_substeps is None else propagate(*args, row_substeps)
+        if nsub > _SUBSTEP_BASE:  # The base count is only used for weak coupling.
+            self._check_populations(amp, amp_new, live, nsub)
         if live is None:
             amp.copy_(amp_new)
             self._hop_integral = hop_int
@@ -939,6 +944,21 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             amp[live] = amp_new[live]
             hop_int[~live] = 0.0
             self._hop_integral = hop_int
+
+    @staticmethod
+    def _check_populations(amp_old, amp_new, live, nsub):
+        """Stop if the propagation did not conserve the populations, before they decide a hop."""
+        change = (amp_new[..., :2].square() - amp_old[..., :2].square()).sum(dim=(1, 2))
+        bad = ~(change.abs() <= _POPULATION_TOLERANCE)  # Also true for NaN.
+        if live is not None:
+            bad &= live
+        if bad.any():
+            raise RuntimeError(
+                f"The electronic populations of trajectories {bad.nonzero().flatten().tolist()} changed their "
+                f"sum by more than {_POPULATION_TOLERANCE} in one step, using up to {nsub} electronic substeps. The "
+                "coupling is not finite or too large for this timestep, usually because two states are almost "
+                "degenerate. Try a smaller timestep."
+            )
 
     def _init_termination_state(self, molecule):
         if not self._termination_enabled:

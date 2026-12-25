@@ -212,7 +212,7 @@ Results that do not depend on the batch
 
 By default, a trajectory can change when you run it in a different batch:
 
-- Each nuclear step uses 8 to 80 electronic substeps, more when the coupling is
+- Each nuclear step uses at least 8 electronic substeps, more when the coupling is
   large. Every trajectory takes as many as the one that needs the most.
 - With the ``'overlap'`` coupling, the whole batch falls back to
   ``'hamiltonian_fd'`` for a step when one trajectory needs it.
@@ -243,6 +243,8 @@ Some differences remain:
 - Sampled initial velocities and Langevin noise use the global PyTorch generator.
 - Self-consistent calculations converge as a batch, so results agree to within
   the convergence tolerances. Small differences can grow in long trajectories.
+- If a coupling is not finite or too large for the timestep, the whole batch stops
+  with an error that names the trajectory.
 
 Output and HDF5 layout
 ----------------------
