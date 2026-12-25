@@ -211,11 +211,12 @@ The ``output`` dictionary controls all output behavior. It should contain the fo
     At each commit, a complete prefix is published through each group's
     ``n_written`` attribute.  By default, it is at least 100 steps and no
     shorter than the earliest HDF5 output cadence.
+    Vectors and transition density matrices are compressed in blocks that match
+    the shorter of this interval and ``'checkpoint every'``, so very frequent
+    commits make files larger and slower to read.
   - ``'batched'`` defaults to ``False``. Set it to ``True`` for one shared
     ``<prefix>.batch.h5`` per writer. The schema changes from 2 to 3.
     Use the same layout and ordered, unique molecule indices on restart.
-    Chunks hold the rows of one commit, so a very short ``flush_every`` or
-    checkpoint cadence makes reading one trajectory slower.
     XYZ output and checkpoint files retain their existing formats.
   - ``'write_mo'`` (bool): if ``True`` include molecular orbital info in ``/data``. **Default:** ``False``
   - ``'transition_properties'`` (bool): if ``True`` include transition dipoles and
