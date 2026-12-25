@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sys
 import tempfile
@@ -70,7 +71,8 @@ class OutputConfig:
         wanted_vectors = {"coordinates", "velocities", "forces"}
         h5 = config.get("h5", {}) or {}
         vals = [v for k, v in h5.items() if k in wanted_vectors and isinstance(v, int) and v > 0]
-        vectors_every = min(vals, default=None)
+        # Visit every due step even when the vector strides do not divide each other.
+        vectors_every = math.gcd(*vals) if vals else None
 
         return cls(
             molid=config.get("molid", [0]),
