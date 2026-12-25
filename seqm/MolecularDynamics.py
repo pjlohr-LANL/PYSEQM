@@ -111,6 +111,12 @@ class OutputConfig:
     def get_h5_write_nonadiabatic(self) -> int:
         return int(self.h5_config.get("nonadiabatic", 0))
 
+    def get_h5_buffer_rows(self) -> int:
+        rows = self.h5_config.get("buffer_rows", 1)
+        if isinstance(rows, bool) or not isinstance(rows, (int, np.integer)) or rows < 1:
+            raise ValueError("output.h5.buffer_rows must be a positive integer.")
+        return int(rows)
+
     def get_h5_flush_every(self) -> int:
         cadences = (
             *self.get_h5_cadence().values(),
@@ -131,10 +137,57 @@ class _H5Track:
     steps: h5py.Dataset
     count: int = 0
     values: Optional[h5py.Dataset] = None
+    buffer_rows: int = 1
+    _buffer: Dict[str, np.ndarray] = field(default_factory=dict, init=False)
+    _pending: int = field(default=0, init=False)
+    last_step: Optional[int] = field(init=False)
+    capacity: int = field(init=False)
 
-    @property
-    def capacity(self) -> int:
-        return int(self.steps.shape[0])
+    def __post_init__(self) -> None:
+        self.capacity = int(self.steps.shape[0])
+        self.last_step = int(self.steps[self.count - 1]) if self.count else None
+
+    def _dataset(self, name: str) -> h5py.Dataset:
+        if name == "steps":
+            return self.steps
+        if name == "values":
+            return self.values
+        return self.group[name]
+
+    def append(self, step: int, mol: int, fields: Dict[str, Any]) -> None:
+        if self.count >= self.capacity:
+            raise RuntimeError(f"HDF5 {self.group.name} capacity exceeded for molecule {mol}.")
+        if self.last_step is not None and step <= self.last_step:
+            raise RuntimeError(
+                f"Non-increasing step for {self.group.name}: previous={self.last_step}, new={step}."
+            )
+
+        row = {"steps": step, **fields}
+        if self.buffer_rows == 1:
+            for name, value in row.items():
+                self._dataset(name)[self.count] = value
+        else:
+            if not self._buffer:
+                for name in row:
+                    dataset = self._dataset(name)
+                    shape = (self.buffer_rows, *dataset.shape[1:])
+                    self._buffer[name] = np.empty(shape, dtype=dataset.dtype)
+            if self._pending == self.buffer_rows:
+                self.drain()
+            # Snapshot now. CPU tensors and their NumPy views can change in place.
+            for name, column in self._buffer.items():
+                column[self._pending] = row[name]
+            self._pending += 1
+        self.count += 1
+        self.last_step = step
+
+    def drain(self) -> None:
+        """Write consecutive rows without publishing them to readers."""
+        if self._pending:
+            start = self.count - self._pending
+            for name, column in self._buffer.items():
+                self._dataset(name)[start : self.count] = column[: self._pending]
+            self._pending = 0
 
     def commit(self) -> None:
         self.group.attrs["n_written"] = np.int64(self.count)
@@ -187,6 +240,7 @@ class HDF5Writer:
         self._tdm_mode = str(output_config.get_h5_tdm_mode())
         self._write_transition_properties = bool(output_config.get_h5_transition_properties())
         self._write_nonadiabatic = int(output_config.get_h5_write_nonadiabatic())
+        self._buffer_rows = output_config.get_h5_buffer_rows()
 
         self._steps = 0
         self._nstates = 0
@@ -327,24 +381,6 @@ class HDF5Writer:
         )
         return _H5Track(group, steps, cls._load_count(group), values)
 
-    @staticmethod
-    def _start_row(track: _H5Track, step: int, *, mol: int) -> int:
-        i = track.count
-        if i >= track.capacity:
-            raise RuntimeError(f"HDF5 {track.group.name} capacity exceeded for molecule {mol}.")
-        if i and step <= int(track.steps[i - 1]):
-            raise RuntimeError(
-                f"Non-increasing step for {track.group.name}: previous={int(track.steps[i - 1])}, new={step}."
-            )
-        track.steps[i] = np.int64(step)
-        return i
-
-    @classmethod
-    def _append_series(cls, track: _H5Track, step: int, value, *, mol: int) -> None:
-        i = cls._start_row(track, step, mol=mol)
-        track.values[i] = value
-        track.count = i + 1
-
     def open(
         self,
         molecule,
@@ -391,6 +427,10 @@ class HDF5Writer:
                         path, mol, molecule, nat, norb, restricted, layout, active_states
                     )
                 self._states[mol] = state
+                # Keep large transition density matrices on the direct path.
+                for track in state.tracks():
+                    if track is not state.series.get("tdm"):
+                        track.buffer_rows = min(self._buffer_rows, track.capacity)
         except BaseException:
             self._close_all()
             raise
@@ -456,7 +496,7 @@ class HDF5Writer:
                 state.nonadiabatic = self._load_track(group, na_len, self._write_nonadiabatic)
 
             for track in state.tracks():
-                if track.count and int(track.steps[track.count - 1]) > step_offset:
+                if track.last_step is not None and track.last_step > step_offset:
                     raise RuntimeError(
                         f"{track.group.name} contains data beyond checkpoint step {step_offset}."
                     )
@@ -572,23 +612,24 @@ class HDF5Writer:
         gap_np = _to_np(e_gap) if self._write_mo else None
 
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
-            track = state.data
-            i = self._start_row(track, step, mol=mol)
-            gd = track.group
-            gd["thermo/T"][i], gd["thermo/Ek"][i], gd["thermo/Ep"][i] = T_np[mol], Ek_np[mol], Ep_np[mol]
-            gd["properties/ground_dipole"][i] = dipole_np[mol]
+            fields = {
+                "thermo/T": T_np[mol],
+                "thermo/Ek": Ek_np[mol],
+                "thermo/Ep": Ep_np[mol],
+                "properties/ground_dipole": dipole_np[mol],
+            }
 
             if self._nstates:
                 active = int(active_np[mol]) if np.ndim(active_np) else int(active_np)
                 e0 = etot_np[mol] - (cis_np[mol, active - 1] if active > 0 else 0.0)
-                gd["excitation/state_energies"][i] = np.r_[e0, e0 + cis_np[mol]]
+                fields["excitation/state_energies"] = np.r_[e0, e0 + cis_np[mol]]
                 if self._write_transition_properties:
-                    gd["excitation/transition_dipole"][i] = td_np[mol]
-                    gd["excitation/oscillator_strength"][i] = osc_np[mol]
+                    fields["excitation/transition_dipole"] = td_np[mol]
+                    fields["excitation/oscillator_strength"] = osc_np[mol]
 
             if self._write_mo:
-                gd["mo/homo_lumo_gap"][i] = gap_np[mol, None] if state.restricted else gap_np[mol]
-            track.count = i + 1
+                fields["mo/homo_lumo_gap"] = gap_np[mol, None] if state.restricted else gap_np[mol]
+            state.data.append(step, mol, fields)
 
     def append_tdm(self, step: int, molecule) -> None:
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
@@ -601,7 +642,7 @@ class HDF5Writer:
                 )
             else:
                 tdm = tdm[:, : state.norb, : state.norb]
-            self._append_series(state.series["tdm"], step, _to_np(tdm), mol=mol)
+            state.series["tdm"].append(step, mol, {"values": _to_np(tdm)})
 
     def append_vectors(self, step: int, molecule) -> None:
         names = [name for name, stride in self._cadence.items() if self._due(step, stride)]
@@ -610,7 +651,7 @@ class HDF5Writer:
         arrays = {name: _to_np(getattr(molecule, "force" if name == "forces" else name)) for name in names}
         for mol, state in self._iter_live(getattr(molecule, "_trajectory_live_mask", None)):
             for name in names:
-                self._append_series(state.series[name], step, arrays[name][mol, : state.nat], mol=mol)
+                state.series[name].append(step, mol, {"values": arrays[name][mol, : state.nat]})
 
     @staticmethod
     def _amplitudes_array(amplitudes):
@@ -629,21 +670,22 @@ class HDF5Writer:
         nac_np = None if nac_dot is None else np.asarray(_to_np(nac_dot))
 
         for mol, state in self._iter_live(live_mask):
-            track = state.nonadiabatic
-            i = self._start_row(track, step, mol=mol)
-            group = track.group
-            group["active_surface"][i] = (
-                -1 if active_np is None else int(active_np[mol] if active_np.ndim else active_np)
-            )
-            group["electronic_amplitudes"][i] = (
-                np.full((self._nstates, 2), np.nan) if amp_np is None else amp_np[mol]
-            )
-            group["NACT"][i] = np.nan if nac_np is None else nac_np[mol, : self._nstates, : self._nstates]
-            track.count = i + 1
+            fields = {
+                "active_surface": -1
+                if active_np is None
+                else int(active_np[mol] if active_np.ndim else active_np),
+                "electronic_amplitudes": np.full((self._nstates, 2), np.nan)
+                if amp_np is None
+                else amp_np[mol],
+                "NACT": np.nan if nac_np is None else nac_np[mol, : self._nstates, : self._nstates],
+            }
+            state.nonadiabatic.append(step, mol, fields)
 
     def flush(self) -> None:
         """Persist values first, then publish committed row counts."""
         for state in self._states.values():
+            for track in state.tracks():
+                track.drain()
             state.h5.flush()
         for state in self._states.values():
             for track in state.tracks():

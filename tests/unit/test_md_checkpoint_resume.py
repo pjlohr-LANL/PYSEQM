@@ -60,19 +60,21 @@ def _run_continuous(md_cls, seqm_parameters, device, species, coordinates, prefi
 
 
 def _run_checkpoint_resume(
-    md_cls, seqm_parameters, device, species, coordinates, prefix, molid, steps, split, **md_kwargs
+    md_cls, seqm_parameters, device, species, coordinates, prefix, molid, steps, split, rows=1, **md_kwargs
 ):
     molecule = _build_molecule(device, species, coordinates, seqm_parameters)
-    md = md_cls(
-        seqm_parameters=seqm_parameters,
-        timestep=0.5,
-        Temp=300.0,
-        output=_output_config(prefix, molid, checkpoint_every=split),
-        **md_kwargs,
-    ).to(device)
+    output = _output_config(prefix, molid, checkpoint_every=split)
+    output["h5"]["buffer_rows"] = rows
+    md = md_cls(seqm_parameters=seqm_parameters, timestep=0.5, Temp=300.0, output=output, **md_kwargs).to(
+        device
+    )
     orig_save = md.save_checkpoint
 
     def _save_and_crash(*args, **kwargs):
+        # Check publication before the simulated crash triggers a final close.
+        with h5py.File(f"{prefix}.{molid[0]}.h5", "r", swmr=True) as h5:
+            for name in ("data", "coordinates", "velocities", "forces"):
+                assert h5[name].attrs["n_written"] == split + 1
         orig_save(*args, **kwargs)
         raise _SimulatedCrash("Simulated crash after checkpoint.")
 
@@ -126,6 +128,7 @@ def test_md_checkpoint_resume_basic(batch_molecule_data, device, tmp_path, metho
         molid,
         steps,
         split,
+        rows=4,
     )
     _compare_runs(continuous, resumed, steps)
 

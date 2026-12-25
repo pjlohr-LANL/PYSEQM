@@ -199,6 +199,14 @@ The ``output`` dictionary controls all output behavior. It should contain the fo
     At each commit, a complete prefix is published through each group's
     ``n_written`` attribute.  By default, it is at least 100 steps and no
     shorter than the earliest HDF5 output cadence.
+  - ``'buffer_rows'`` is the maximum number of snapshots to collect in host
+    memory per molecule and output stream before writing a block. The default
+    of ``1`` writes each row immediately. For example, try ``16`` when saving
+    every 10 steps and flushing every 100. Memory use grows with the number
+    of molecules, rows and fields. Transition density matrices always write
+    directly. A full buffer can write before a flush, but readers still use
+    ``n_written``. Flushes, checkpoints and normal close include partial
+    blocks. The file layout and restart checks are independent of buffer size.
   - ``'write_mo'`` (bool): if ``True`` include molecular orbital info in ``/data``. **Default:** ``False``
   - ``'transition_properties'`` (bool): if ``True`` include transition dipoles and
     oscillator strengths in ``/data/excitation``. They are computed and written
