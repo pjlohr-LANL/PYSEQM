@@ -1250,7 +1250,8 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         if not torch.is_tensor(cache_new.get("energies")):
             raise RuntimeError("Missing 'energies' in electronic cache for current step.")
 
-        self._update_termination(molecule, cache_new["energies"], coords_before, i + self.step_offset + 1)
+        # The MD loop already starts at step_offset when resuming a checkpoint.
+        self._update_termination(molecule, cache_new["energies"], coords_before, i + 1)
 
         # ---- Half kick to t+dt (survivors only) ----
         with torch.no_grad():
@@ -1314,9 +1315,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
 
         self._propagate_electronic(cache_old, cache_new, substeps=self._electronic_substeps)
 
-        self._after_electronic_update(
-            molecule, excitation_energies=cache_new["energies"], step=i + self.step_offset
-        )
+        self._after_electronic_update(molecule, excitation_energies=cache_new["energies"], step=i)
         if self._has_terminated:
             self._freeze_terminated(molecule)
         # molecule.w = None
