@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -191,6 +192,8 @@ class HDF5Writer:
         self._steps = 0
         self._nstates = 0
         self._include_initial = False
+        self._discarded_step: Optional[int] = None
+        self._recovered_files = 0
 
     @staticmethod
     def _n_timepoints(steps: int, stride: int, include_initial: bool) -> int:
@@ -315,17 +318,26 @@ class HDF5Writer:
         )
         return _H5Track(group, steps, values=values)
 
-    @classmethod
     def _load_track(
-        cls, group: h5py.Group, length: int, stride: int, values_shape: Optional[Tuple[int, ...]] = None
+        self,
+        group: h5py.Group,
+        length: int,
+        stride: int,
+        step_offset: int,
+        values_shape: Optional[Tuple[int, ...]] = None,
     ) -> _H5Track:
         if int(group.attrs.get("stride", -1)) != stride:
             raise RuntimeError(f"Stride mismatch for {group.name}.")
-        steps = cls._require_dataset(group, "steps", (length,), np.int64)
+        steps = self._require_dataset(group, "steps", (length,), np.int64)
         values = (
-            None if values_shape is None else cls._require_dataset(group, "values", values_shape, np.float64)
+            None if values_shape is None else self._require_dataset(group, "values", values_shape, np.float64)
         )
-        return _H5Track(group, steps, cls._load_count(group), values)
+        # The resumed run recomputes every row after the checkpoint.
+        committed = steps[: self._load_count(group)]
+        count = int(np.searchsorted(committed, step_offset, side="right"))
+        if count < len(committed):
+            self._discarded_step = max(self._discarded_step or 0, int(committed[-1]))
+        return _H5Track(group, steps, count, values)
 
     @staticmethod
     def _start_row(track: _H5Track, step: int, *, mol: int) -> int:
@@ -363,6 +375,8 @@ class HDF5Writer:
         self._steps = int(steps)
         self._nstates = max(0, int(excited_states))
         self._include_initial = bool(include_initial)
+        self._discarded_step = None
+        self._recovered_files = 0
         if self._nstates == 0 and (
             self._write_tdm > 0 or self._write_transition_properties or self._write_nonadiabatic > 0
         ):
@@ -391,14 +405,50 @@ class HDF5Writer:
                         path, mol, molecule, nat, norb, restricted, layout, active_states
                     )
                 self._states[mol] = state
+            if self._recovered_files:
+                print(f"Recovered {self._recovered_files} HDF5 file(s) not closed cleanly.", flush=True)
+            if self._discarded_step is not None:
+                # Publish the shorter prefix before any row is overwritten.
+                self.flush()
+                print(
+                    f"Resuming at step {step_offset}: discarded HDF5 output "
+                    f"through step {self._discarded_step}.",
+                    flush=True,
+                )
         except BaseException:
             self._close_all()
             raise
 
+    def _open_existing(self, path: str) -> h5py.File:
+        """Open a trajectory for appending, recovering it if its writer was killed."""
+        try:
+            return h5py.File(path, "r+", libver="latest")
+        except OSError as exc:
+            if "h5clear" not in str(exc):
+                raise
+        # A hard kill leaves HDF5's write flags set, which blocks appending. SWMR
+        # reads still work, so copy the contents into a file without the flags.
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp_h5_", suffix=".h5")
+        os.close(tmp_fd)
+        try:
+            with h5py.File(path, "r", libver="latest", swmr=True) as source:
+                with h5py.File(tmp_path, "w", libver="latest") as target:
+                    for name, value in source.attrs.items():
+                        target.attrs[name] = value
+                    for name in source:
+                        source.copy(name, target)
+            shutil.copymode(path, tmp_path)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        self._recovered_files += 1
+        return h5py.File(path, "r+", libver="latest")
+
     def _open_resume(
         self, path: str, mol: int, molecule, nat: int, norb: int, restricted: bool, *, step_offset: int
     ) -> _MoleculeState:
-        h5 = h5py.File(path, "r+", libver="latest")
+        h5 = self._open_existing(path)
         state = _MoleculeState(h5, nat, norb, restricted)
         try:
             actual = h5.attrs.get("writer_config")
@@ -425,7 +475,7 @@ class HDF5Writer:
                 raise RuntimeError(f"Data-output configuration does not match {path}.")
             if data_len:
                 gd = self._require_group(h5, "data")
-                state.data = self._load_track(gd, data_len, self._data_every)
+                state.data = self._load_track(gd, data_len, self._data_every, step_offset)
 
             for name, stride in self._cadence.items():
                 length = layout.vectors[name]
@@ -433,7 +483,9 @@ class HDF5Writer:
                     raise RuntimeError(f"Vector configuration for {name!r} does not match {path}.")
                 if length:
                     group = self._require_group(h5, name)
-                    state.series[name] = self._load_track(group, length, stride, (length, nat, 3))
+                    state.series[name] = self._load_track(
+                        group, length, stride, step_offset, (length, nat, 3)
+                    )
 
             tdm_len = layout.tdm
             tdm_path = "data/excitation/transition_density_matrices"
@@ -443,7 +495,7 @@ class HDF5Writer:
             if has_tdm:
                 group = self._require_group(h5, tdm_path)
                 state.series["tdm"] = self._load_track(
-                    group, tdm_len, self._write_tdm, self._tdm_shape(tdm_len, norb)
+                    group, tdm_len, self._write_tdm, step_offset, self._tdm_shape(tdm_len, norb)
                 )
 
             na_len = layout.nonadiabatic
@@ -453,13 +505,8 @@ class HDF5Writer:
                 raise RuntimeError(f"Nonadiabatic configuration does not match {path}.")
             if has_na:
                 group = self._require_group(h5, na_path)
-                state.nonadiabatic = self._load_track(group, na_len, self._write_nonadiabatic)
+                state.nonadiabatic = self._load_track(group, na_len, self._write_nonadiabatic, step_offset)
 
-            for track in state.tracks():
-                if track.count and int(track.steps[track.count - 1]) > step_offset:
-                    raise RuntimeError(
-                        f"{track.group.name} contains data beyond checkpoint step {step_offset}."
-                    )
             if h5.attrs.get("swmr", False):
                 h5.flush()
                 h5.swmr_mode = True
@@ -696,7 +743,30 @@ class XYZWriter:
             xyz_fn = f"{self.config.prefix}.{mol}.xyz"
             if self.step_offset == 0:
                 _rotate_existing(xyz_fn)
+            else:
+                self._discard_after(xyz_fn, self.step_offset)
             self.files[mol] = open(xyz_fn, "a+", buffering=bufsize)
+
+    @staticmethod
+    def _discard_after(path: str, step: int):
+        """Drop frames after a checkpoint, including a frame cut short by a kill."""
+        if not os.path.exists(path):
+            return
+        with open(path, "r+b") as fh:
+            while True:
+                start = fh.tell()
+                n_atoms, comment = fh.readline(), fh.readline()
+                if not comment.endswith(b"\n"):
+                    break  # end of file, or an incomplete frame header
+                try:
+                    frame_step, n_atoms = int(comment.split()[1]), int(n_atoms)
+                except (IndexError, ValueError) as exc:
+                    raise RuntimeError(f"Unrecognized XYZ frame at byte {start} of {path}.") from exc
+                if frame_step > step:
+                    break
+                for _ in range(n_atoms):
+                    fh.readline()
+            fh.truncate(start)
 
     def write(self, step: int, molecule, Ek, L):
         """Write XYZ frame for current step."""
