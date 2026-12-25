@@ -98,6 +98,17 @@ def _electronic_rhs(xr, yi, theta, nac_proj):
     return dx, dy
 
 
+def _checked_trajectory_ids(ids):
+    if ids is None:
+        return None
+    ids = torch.as_tensor(ids)
+    if ids.ndim != 1 or ids.dtype == torch.bool or ids.is_floating_point() or ids.is_complex():
+        raise ValueError("trajectory_ids must be a one-dimensional sequence of integers.")
+    if ids.unique().numel() != ids.numel():
+        raise ValueError("trajectory_ids must be unique within a batch.")
+    return ids.to(torch.int64, copy=True)
+
+
 def _substep_counts(nd_old, nd_new, dt_total: float, live=None):
     """Number of RK4 substeps each trajectory needs, more during coupling spikes.
 
@@ -313,39 +324,18 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         self._reset_cis_guess = False
         # CIS amplitudes of the last step. They fix the signs of the states in the next one.
         self._last_cis_amp: Optional[torch.Tensor] = None
-        # Options that keep a trajectory independent of the others in its batch.
-        self._substep_mode = str(na_cfg.get("substep_mode", "batch_max")).strip().lower()
-        if self._substep_mode not in ("batch_max", "per_trajectory"):
-            raise ValueError(
-                "nonadiabatic.substep_mode must be 'batch_max' or 'per_trajectory', "
-                f"got {self._substep_mode!r}."
-            )
-        self._hop_rng = str(na_cfg.get("hop_rng", "torch")).strip().lower()
-        if self._hop_rng not in ("torch", "counter"):
-            raise ValueError(f"nonadiabatic.hop_rng must be 'torch' or 'counter', got {self._hop_rng!r}.")
+        # Keep each trajectory independent of the others in its batch.
+        self._batch_independent = bool(na_cfg.get("batch_independent", False))
         hop_seed = na_cfg.get("hop_rng_seed")
+        if not self._batch_independent and (hop_seed is not None or trajectory_ids is not None):
+            raise ValueError(
+                "nonadiabatic.hop_rng_seed and trajectory_ids need nonadiabatic.batch_independent=True."
+            )
         if hop_seed is not None and (isinstance(hop_seed, bool) or not isinstance(hop_seed, Integral)):
             raise ValueError(f"nonadiabatic.hop_rng_seed must be an integer, got {hop_seed!r}.")
         self._hop_rng_seed: Optional[int] = None if hop_seed is None else int(hop_seed)
-        self.trajectory_ids = trajectory_ids
-        self._hop_step = 0
-
-    @property
-    def trajectory_ids(self) -> Optional[torch.Tensor]:
-        """IDs that select the ``hop_rng='counter'`` draws, in batch order."""
-        return self._trajectory_ids
-
-    @trajectory_ids.setter
-    def trajectory_ids(self, value):
-        if value is not None:
-            value = torch.as_tensor(value)
-            integers = not (value.dtype == torch.bool or value.is_floating_point() or value.is_complex())
-            if value.ndim != 1 or not integers:
-                raise ValueError("trajectory_ids must be a one-dimensional sequence of integers.")
-            if value.unique().numel() != value.numel():
-                raise ValueError("trajectory_ids must be unique within a batch.")
-            value = value.to(torch.int64, copy=True)
-        self._trajectory_ids = value
+        self._trajectory_ids = _checked_trajectory_ids(trajectory_ids)
+        self._hop_draw = step_offset  # Number of the next hop draw. Equals the step in a single run.
 
     def _trajectory_ids_on(self, nmol: int, device) -> torch.Tensor:
         if self._trajectory_ids is None:
@@ -368,11 +358,14 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         *args,
         **kwargs,
     ):
-        if self._hop_rng == "counter":
+        if self._batch_independent:
             if seed is not None and self.seqm_parameters["nonadiabatic"].get("hop_rng_seed") is None:
                 self._hop_rng_seed = int(seed)
+                self._hop_draw = self.step_offset
             if self._hop_rng_seed is None:
-                raise ValueError("hop_rng='counter' needs nonadiabatic.hop_rng_seed or run(seed=...).")
+                raise ValueError(
+                    "nonadiabatic.batch_independent needs nonadiabatic.hop_rng_seed or run(seed=...)."
+                )
             self._trajectory_ids_on(molecule.species.shape[0], molecule.coordinates.device)
         return super().run(molecule, steps, learned_parameters, reuse_P, remove_com, seed, *args, **kwargs)
 
@@ -924,7 +917,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         if substeps is None:
             counts = _substep_counts(nd_old, nd_new, dt_total, live)
             nsub = int(counts.max().item())
-            if self._substep_mode == "per_trajectory" and nsub > _SUBSTEP_BASE:
+            if self._batch_independent and nsub > _SUBSTEP_BASE:
                 row_substeps = counts
         else:
             nsub = int(substeps)
@@ -1193,6 +1186,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             "prev_state": self._tensor_cpu(getattr(self, "prev_state", None)),
             "current_potential": self._tensor_cpu(self._current_potential),
             "hop_rng_seed": self._hop_rng_seed,
+            "hop_draw": self._hop_draw,
             "trajectory_ids": self._tensor_cpu(self._trajectory_ids),
         }
         if self._termination_enabled:
@@ -1261,9 +1255,9 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             exc_cfg["_nad_nstates"] = int(saved_nstates)
             exc_cfg["n_states"] = int(saved_nstates)
 
-        nad = nad_cls(**kwargs).to(device)
-
         resume_state = ckpt.get("nad_state", {})
+        nad = nad_cls(trajectory_ids=resume_state.get("trajectory_ids"), **kwargs).to(device)
+
         active_states = resume_state.get("active_states")
         if torch.is_tensor(active_states):
             nad._active_states = active_states.to(device)
@@ -1275,7 +1269,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             if torch.is_tensor(value):
                 setattr(nad, f"_{name}", value.to(device))
         nad._hop_rng_seed = resume_state.get("hop_rng_seed", nad._hop_rng_seed)
-        nad.trajectory_ids = resume_state.get("trajectory_ids")
+        nad._hop_draw = resume_state.get("hop_draw", nad._hop_draw)
         nad._resume_state = resume_state
         Molecular_Dynamics_Langevin._restore_rng(ckpt)
 
@@ -1391,7 +1385,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
                 fallback = compute_tdc_hamiltonian_fd(
                     self, molecule, cache_new, learned_parameters, vel_old, acc_old, validate=True
                 )
-                if self._substep_mode == "per_trajectory":
+                if self._batch_independent:
                     nac_dt = torch.where(failed[:, None, None], fallback, nac_dt)
                 else:
                     nac_dt = fallback
@@ -1478,9 +1472,10 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
 
         # Cumulative draw per molecule
         cumsum = torch.cumsum(g_rows, dim=1)
-        if self._hop_rng == "counter":
+        if self._batch_independent:
             ids = self._trajectory_ids_on(nmol, device)
-            r = counter_uniform(self._hop_rng_seed, ids, self._hop_step, dtype=cumsum.dtype)
+            r = counter_uniform(self._hop_rng_seed, ids, self._hop_draw, dtype=cumsum.dtype)
+            self._hop_draw += 1
         else:
             r = torch.rand(nmol, device=device)
         # Use a strict comparison so a zero-valued draw does not select a
@@ -1643,7 +1638,6 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
 
         # ---------------- end trivial crossing handling ----------------
 
-        self._hop_step = current_step
         hop_targets_t = self._attempt_hop()
         if live_mask is not None:
             hop_targets_t = hop_targets_t.masked_fill(~live_mask, -1)

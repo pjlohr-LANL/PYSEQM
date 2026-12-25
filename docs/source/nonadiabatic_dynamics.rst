@@ -193,41 +193,38 @@ Important FSSH inputs
 ``nonadiabatic['detect_crossings']``
   Enables trivial crossing detection. The default is ``True``.
 
-``nonadiabatic['substep_mode']``
-  Each nuclear step uses 8 to 80 electronic substeps, more when the coupling is
-  large. With ``'batch_max'``, the default, every trajectory takes as many as the
-  one that needs the most. With ``'per_trajectory'``, each takes only its own.
-  This also applies to the ``'overlap'`` coupling: by default the whole batch
-  falls back to ``'hamiltonian_fd'`` for a step when one trajectory needs it, and
-  with ``'per_trajectory'`` only the trajectories that need it do.
-
-``nonadiabatic['hop_rng']``
-  Source of the random numbers for hops. ``'torch'``, the default, uses the
-  global PyTorch generator. ``'counter'`` computes each number from the hop seed,
-  the trajectory ID and the step.
+``nonadiabatic['batch_independent']``
+  With ``True``, a trajectory does not depend on the others in its batch. The
+  default is ``False``. See `Results that do not depend on the batch`_.
 
 ``nonadiabatic['hop_rng_seed']``
-  Integer hop seed for ``'counter'``. The default is the ``seed`` passed to ``run``.
+  Integer seed for the hop draws with ``batch_independent``. The default is the
+  ``seed`` passed to ``run``.
 
 ``trajectory_ids``
-  Unique integer IDs for the trajectories in the batch, used by ``'counter'``. The
-  default is the position in the batch. Set them when you split an ensemble over
-  several batches, otherwise trajectories in different batches share random numbers.
+  Unique integer IDs for the trajectories in the batch, used for the hop draws with
+  ``batch_independent``. The default is the position in the batch. Set them when you
+  split an ensemble over several batches, otherwise trajectories in different batches
+  share random numbers.
 
 Results that do not depend on the batch
 ---------------------------------------
 
-By default, a trajectory can change when you run it in a different batch. A
-coupling spike or an unreliable overlap in one trajectory changes how all the
-others are propagated, and the hop draws depend on batch size and order. To avoid
-this, use
+By default, a trajectory can change when you run it in a different batch:
+
+- Each nuclear step uses 8 to 80 electronic substeps, more when the coupling is
+  large. Every trajectory takes as many as the one that needs the most.
+- With the ``'overlap'`` coupling, the whole batch falls back to
+  ``'hamiltonian_fd'`` for a step when one trajectory needs it.
+- Hop draws come from the global PyTorch generator in batch order.
+
+With ``batch_independent``, each trajectory takes its own number of substeps and
+uses the fallback only when it needs it. Its hop draws depend only on the seed, its
+ID and the number of draws so far.
 
 .. code-block:: python
 
-   seqm_parameters["nonadiabatic"] = {
-       "substep_mode": "per_trajectory",
-       "hop_rng": "counter",
-   }
+   seqm_parameters["nonadiabatic"] = {"batch_independent": True}
    dyn = SurfaceHoppingDynamics(
        seqm_parameters=seqm_parameters,
        trajectory_ids=[91, 11],
@@ -235,9 +232,11 @@ this, use
        initial_state=2,
        output=output,
    ).to(device)
+   dyn.run(molecule, steps=1000, seed=7)
 
 Keep each ID with its initial coordinates and velocities, and use the same seed
-for every batch. Checkpoints store the seed and the IDs.
+for every batch. Restarts continue the same draws. So does another call to ``run``
+on the same object, unless you pass it a new ``seed``.
 
 Some differences remain:
 

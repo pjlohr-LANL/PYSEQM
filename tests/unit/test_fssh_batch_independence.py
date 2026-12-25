@@ -1,4 +1,4 @@
-"""Surface hopping options that keep a trajectory independent of the others in its batch."""
+"""Surface hopping with trajectories that do not depend on the others in their batch."""
 
 import contextlib
 import io
@@ -25,7 +25,7 @@ def test_counter_hash_matches_splitmix64():
     assert actual.tolist() == [_signed(_mix_scalar(v)) for v in values]
 
 
-def test_counter_draws_depend_only_on_seed_id_and_step():
+def test_counter_draws_depend_only_on_seed_id_and_draw_number():
     ids = torch.arange(1000)
     draws = counter_uniform(422, ids, 31)
     order = torch.randperm(1000, generator=torch.Generator().manual_seed(1))
@@ -39,12 +39,12 @@ def test_counter_draws_are_uniform_and_uncorrelated():
     stats = pytest.importorskip("scipy.stats")
     ids = torch.arange(100_000)
     draws = counter_uniform(422, ids, 7)
-    over_steps = torch.cat([counter_uniform(9, torch.tensor([3]), step) for step in range(20_000)])
-    for sample in (draws, over_steps):
+    one_trajectory = torch.cat([counter_uniform(9, torch.tensor([3]), draw) for draw in range(20_000)])
+    for sample in (draws, one_trajectory):
         assert 0.0 <= sample.min() and sample.max() < 1.0
         assert stats.kstest(sample.numpy(), "uniform").pvalue > 1e-3
-    next_step, next_seed = counter_uniform(422, ids, 8), counter_uniform(423, ids, 7)
-    for a, b in ((draws, next_step), (draws, next_seed), (draws[:-1], draws[1:])):
+    next_draw, next_seed = counter_uniform(422, ids, 8), counter_uniform(423, ids, 7)
+    for a, b in ((draws, next_draw), (draws, next_seed), (draws[:-1], draws[1:])):
         assert abs(np.corrcoef(a, b)[0, 1]) < 0.015  # Five standard errors.
 
 
@@ -101,9 +101,13 @@ def _sharp_crossing(x):
     return TullyModel._two_state_from_diabatic(v11, -v11, v12, dv11, -dv11, -2.0 * d * x * v12)
 
 
-def _run_tully(ids, **options):
-    dyn = TullyFSSH(TullyModel(_sharp_crossing, name="sharp"), timestep=0.25, nonadiabatic=options)
-    dyn.trajectory_ids = ids
+def _run_tully(ids, batch_independent=True):
+    dyn = TullyFSSH(
+        TullyModel(_sharp_crossing, name="sharp"),
+        timestep=0.25,
+        nonadiabatic={"batch_independent": batch_independent},
+        trajectory_ids=ids if batch_independent else None,
+    )
     velocities = torch.tensor([VELOCITIES[i] for i in ids], dtype=torch.float64)
     # Every trajectory reaches the crossing after 12 fs.
     molecule = TullyMolecule(x0=-12.0 * velocities, v0=velocities, mass=1.0971598, dtype=torch.float64)
@@ -119,17 +123,22 @@ def _run_tully(ids, **options):
 
 def test_trajectories_do_not_depend_on_their_batch():
     ids = [4, 1, 5, 0, 3, 2]
-    options = {"substep_mode": "per_trajectory", "hop_rng": "counter"}
-    batched = _run_tully(ids, **options)
+    batched = _run_tully(ids)
     assert any(hops for hops, _ in batched.values())
-    alone = {i: _run_tully([i], **options)[i] for i in ids}
+    alone = {i: _run_tully([i])[i] for i in ids}
     for i in ids:
         assert batched[i][0] == alone[i][0]
         torch.testing.assert_close(batched[i][1], alone[i][1], rtol=0, atol=1e-10)
 
-    # By default the largest coupling in the batch sets every trajectory's substeps.
-    shared = _run_tully(ids, hop_rng="counter")
-    assert max((shared[i][1] - alone[i][1]).abs().max() for i in ids) > 1e-9
+
+@pytest.mark.parametrize("batch_independent", [True, False])
+def test_other_trajectories_change_the_substeps_only_by_default(monkeypatch, batch_independent):
+    monkeypatch.setattr(TullyFSSH, "_attempt_hop", lambda self: torch.full_like(self._active_states, -1))
+    # Trajectory 5 is faster, so its coupling is larger and it needs more substeps than trajectory 4.
+    alone = _run_tully([4], batch_independent)[4][1]
+    batched = _run_tully([4, 5], batch_independent)[4][1]
+    difference = (batched - alone).abs().max()
+    assert difference < 1e-12 if batch_independent else difference > 1e-9
 
 
 @pytest.mark.parametrize("changed", ["orbitals", "states"])
@@ -167,44 +176,61 @@ def test_only_trajectories_with_an_unreliable_overlap_use_the_fallback(
 
     overlap = coupling([0, 0, 0])
     assert ((overlap - fallback).abs().amax(dim=(1, 2)) > 1.0).all()
-    own = coupling([0, 1, 0], substep_mode="per_trajectory")
+    own = coupling([0, 1, 0], batch_independent=True)
     torch.testing.assert_close(own[1], fallback[1], rtol=0, atol=0)
     torch.testing.assert_close(own[[0, 2]], overlap[[0, 2]], rtol=0, atol=1e-9)
     # By default one unreliable overlap switches the whole batch.
     torch.testing.assert_close(coupling([0, 1, 0]), fallback, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "key, value",
-    [("substep_mode", "unknown"), ("hop_rng", "unknown"), ("hop_rng_seed", 0.5), ("hop_rng_seed", True)],
-)
-def test_invalid_option_is_named(key, value):
-    with pytest.raises(ValueError, match=f"nonadiabatic.{key}"):
-        TullyFSSH(TullyModel.single_crossing(), nonadiabatic={key: value})
+@pytest.mark.parametrize("seed", [0.5, True])
+def test_a_hop_seed_must_be_an_integer(seed):
+    options = {"batch_independent": True, "hop_rng_seed": seed}
+    with pytest.raises(ValueError, match="nonadiabatic.hop_rng_seed"):
+        TullyFSSH(TullyModel.single_crossing(), nonadiabatic=options)
 
 
 @pytest.mark.parametrize("ids", [[12, 12], [1.5, 2.0], [[1, 2]], [True, False]])
-def test_invalid_trajectory_ids(ids):
-    dyn = TullyFSSH(TullyModel.single_crossing())
-    with pytest.raises(ValueError, match="trajectory_ids"):
-        dyn.trajectory_ids = ids
+def test_invalid_trajectory_ids_are_refused(ids):
+    options = {"batch_independent": True}
+    with pytest.raises(ValueError, match="trajectory_ids must be"):
+        TullyFSSH(TullyModel.single_crossing(), nonadiabatic=options, trajectory_ids=ids)
 
 
-def test_counter_draws_need_a_seed_and_one_id_per_trajectory():
-    dyn = TullyFSSH(TullyModel.single_crossing(), nonadiabatic={"hop_rng": "counter"})
-    with pytest.raises(ValueError, match="hop_rng_seed"):
+@pytest.mark.parametrize("options, ids", [({"hop_rng_seed": 3}, None), ({}, [4])])
+def test_a_hop_seed_or_ids_without_batch_independence_are_refused(options, ids):
+    with pytest.raises(ValueError, match="need nonadiabatic.batch_independent=True"):
+        TullyFSSH(TullyModel.single_crossing(), nonadiabatic=options, trajectory_ids=ids)
+
+
+def test_batch_independence_needs_a_seed_and_one_id_per_trajectory():
+    options = {"batch_independent": True}
+    dyn = TullyFSSH(TullyModel.single_crossing(), nonadiabatic=options, trajectory_ids=[3, 4])
+    with pytest.raises(ValueError, match="needs nonadiabatic.hop_rng_seed or run"):
         dyn.run(TullyMolecule(-1.0, 0.1), steps=1)
-    dyn.trajectory_ids = [3, 4]
     with pytest.raises(ValueError, match="2 entries for 1 trajectories"):
         dyn.run(TullyMolecule(-1.0, 0.1), steps=1, seed=0)
 
 
-@pytest.mark.parametrize("hop_seed, expected", [(None, [0, 23]), (17, [17, 17])])
-def test_run_seed_sets_the_hop_seed_unless_configured(hop_seed, expected):
-    options = {"hop_rng": "counter", "hop_rng_seed": hop_seed}
+@pytest.mark.parametrize(
+    "hop_seed, expected",
+    [
+        (None, [(5, 0), (5, 1), (5, 2), (5, 3), (6, 0), (6, 1)]),
+        (17, [(17, 0), (17, 1), (17, 2), (17, 3), (17, 4), (17, 5)]),
+    ],
+)
+def test_hop_draws_repeat_only_with_a_new_run_seed(monkeypatch, hop_seed, expected):
+    draws = []
+
+    def record_draw(seed, trajectory_ids, draw, dtype):
+        draws.append((seed, draw))
+        return counter_uniform(seed, trajectory_ids, draw, dtype)
+
+    monkeypatch.setattr("seqm.NonadiabaticDynamics.counter_uniform", record_draw)
+    options = {"batch_independent": True, "hop_rng_seed": hop_seed}
     dyn = TullyFSSH(TullyModel.single_crossing(), nonadiabatic=options)
-    used = []
-    for seed in (0, 23):
-        dyn.run(TullyMolecule(-1.0, 0.1), steps=1, seed=seed)
-        used.append(dyn._hop_rng_seed)
-    assert used == expected
+    molecule = TullyMolecule(-1.0, 0.1)
+    with contextlib.redirect_stdout(io.StringIO()):
+        for seed in (5, None, 6):
+            dyn.run(molecule, steps=2, seed=seed)
+    assert draws == expected

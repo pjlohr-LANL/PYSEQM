@@ -208,16 +208,24 @@ def test_nonadiabatic_checkpoint_resume_surface_hopping(
 def test_counter_hop_draws_continue_after_a_restart(methanal_batch_data, device, tmp_path, monkeypatch):
     species, coordinates = methanal_batch_data
     params = _seqm_parameters("AM1", excited=True)
-    params["nonadiabatic"] = {"substep_mode": "per_trajectory", "hop_rng": "counter"}
+    params["nonadiabatic"] = {"batch_independent": True}
     steps, split = 4, 2
     ids = [91, 11, 73]
     draws = []
 
-    def record_draw(seed, trajectory_ids, step, dtype):
-        draws.append((seed, trajectory_ids.tolist(), step))
-        return counter_uniform(seed, trajectory_ids, step, dtype)
+    def record_draw(seed, trajectory_ids, draw, dtype):
+        draws.append((seed, trajectory_ids.tolist(), draw))
+        return counter_uniform(seed, trajectory_ids, draw, dtype)
+
+    initialize = SurfaceHoppingDynamics.initialize
+
+    def initialize_after_an_earlier_run(self, *args, **kwargs):
+        if self.step_offset == 0:
+            self._hop_draw = 10
+        initialize(self, *args, **kwargs)
 
     monkeypatch.setattr("seqm.NonadiabaticDynamics.counter_uniform", record_draw)
+    monkeypatch.setattr(SurfaceHoppingDynamics, "initialize", initialize_after_an_earlier_run)
     continuous = _run_continuous(
         params,
         device,
@@ -239,8 +247,8 @@ def test_counter_hop_draws_continue_after_a_restart(methanal_batch_data, device,
         split,
         trajectory_ids=ids,
     )
-    # The restart gets no seed or IDs, so both must come from the checkpoint.
-    assert draws == [(0, ids, step) for step in range(steps)] * 2
+    # The restart gets no seed, IDs or draw number, so they must come from the checkpoint.
+    assert draws == [(0, ids, 10 + step) for step in range(steps)] * 2
     _compare_runs(continuous, resumed, steps)
 
 

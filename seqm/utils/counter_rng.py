@@ -1,7 +1,7 @@
 """Random numbers for surface hopping that do not depend on the batch.
 
-Each draw is a function of ``(seed, trajectory ID, step)`` only, so a trajectory
-gets the same number at a given step whatever the batch size, order or other
+Each value is a function of ``(seed, trajectory ID, draw number)`` only, so a
+trajectory gets the same numbers whatever the batch size, order or other
 trajectories. The hash nests the splitmix64 finalizer (Steele, Lea & Flood,
 OOPSLA 2014) over the three values, using wrapping ``int64`` tensor arithmetic
 on the device.
@@ -42,17 +42,17 @@ def _mix_scalar(z: int) -> int:
     return z ^ (z >> 31)
 
 
-def _counter_bits(seed: int, trajectory_ids: torch.Tensor, step: int) -> torch.Tensor:
+def _counter_bits(seed: int, trajectory_ids: torch.Tensor, draw: int) -> torch.Tensor:
     """64 hashed bits, as int64, for each trajectory ID."""
     key = _mix_scalar(_mix_scalar(int(seed) + _GAMMA))
     hashed = _mix64((trajectory_ids.to(torch.int64) + 1) * _signed(_GAMMA) ^ _signed(key))
-    return _mix64(hashed ^ _signed(_mix_scalar((int(step) + 1) * _GAMMA)))
+    return _mix64(hashed ^ _signed(_mix_scalar((int(draw) + 1) * _GAMMA)))
 
 
 def counter_uniform(
-    seed: int, trajectory_ids: torch.Tensor, step: int, dtype: torch.dtype = torch.float64
+    seed: int, trajectory_ids: torch.Tensor, draw: int, dtype: torch.dtype = torch.float64
 ) -> torch.Tensor:
     """One uniform draw on [0, 1) for each trajectory ID."""
     # Use as many bits as the dtype can hold. Rounding a 53-bit draw to FP32 could give 1.0.
     precision = 1 - int(math.log2(torch.finfo(dtype).eps))
-    return _shr(_counter_bits(seed, trajectory_ids, step), 64 - precision).to(dtype).mul_(2.0**-precision)
+    return _shr(_counter_bits(seed, trajectory_ids, draw), 64 - precision).to(dtype).mul_(2.0**-precision)
