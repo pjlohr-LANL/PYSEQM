@@ -653,6 +653,12 @@ class HDF5Writer:
             state.h5.flush()
 
     def _close_all(self):
+        # HDF5 can scan open objects across files during close. Release all tracks first.
+        for state in self._states.values():
+            state.data = None
+            state.nonadiabatic = None
+            state.series.clear()
+
         error = None
         for state in self._states.values():
             try:
@@ -663,12 +669,10 @@ class HDF5Writer:
         return error
 
     def close(self) -> None:
-        error = None
         try:
             self.flush()
-        except BaseException as exc:
-            error = exc
-        error = error or self._close_all()
+        finally:
+            error = self._close_all()
         if error is not None:
             raise error
 
