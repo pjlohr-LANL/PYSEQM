@@ -8,6 +8,7 @@ from seqm.MolecularDynamics import Molecular_Dynamics_Langevin
 from seqm.Molecule import Molecule
 from seqm.NonadiabaticDynamics import SurfaceHoppingDynamics
 from seqm.seqm_functions.constants import Constants
+from seqm.utils.counter_rng import counter_uniform
 
 from ..reference_data import assert_allclose
 
@@ -87,7 +88,7 @@ def _restore_initialized_from_checkpoint(path, device):
     return dyn, molecule
 
 
-def _run_continuous(seqm_parameters, device, species, coordinates, prefix, molid, steps):
+def _run_continuous(seqm_parameters, device, species, coordinates, prefix, molid, steps, **kwargs):
     molecule = _build_molecule(device, species, coordinates, seqm_parameters)
     dyn = SurfaceHoppingDynamics(
         seqm_parameters=seqm_parameters,
@@ -95,12 +96,15 @@ def _run_continuous(seqm_parameters, device, species, coordinates, prefix, molid
         Temp=300.0,
         output=_output_config(prefix, molid, checkpoint_every=0),
         initial_state=1,
+        **kwargs,
     ).to(device)
     dyn.run(molecule, steps=steps, reuse_P=True, remove_com=None, seed=0)
     return _read_last_frame(prefix, molid)
 
 
-def _run_checkpoint_resume(seqm_parameters, device, species, coordinates, prefix, molid, steps, split):
+def _run_checkpoint_resume(
+    seqm_parameters, device, species, coordinates, prefix, molid, steps, split, **kwargs
+):
     molecule = _build_molecule(device, species, coordinates, seqm_parameters)
     dyn = SurfaceHoppingDynamics(
         seqm_parameters=seqm_parameters,
@@ -108,6 +112,7 @@ def _run_checkpoint_resume(seqm_parameters, device, species, coordinates, prefix
         Temp=300.0,
         output=_output_config(prefix, molid, checkpoint_every=split),
         initial_state=1,
+        **kwargs,
     ).to(device)
     orig_save = dyn.save_checkpoint
 
@@ -198,6 +203,45 @@ def test_nonadiabatic_checkpoint_resume_surface_hopping(
     # Termination records completed steps. The hop callback adds one when logging an event.
     assert termination_steps == list(range(1, steps + 1))
     assert hop_steps == list(range(steps))
+
+
+def test_counter_hop_draws_continue_after_a_restart(methanal_batch_data, device, tmp_path, monkeypatch):
+    species, coordinates = methanal_batch_data
+    params = _seqm_parameters("AM1", excited=True)
+    params["nonadiabatic"] = {"substep_mode": "per_trajectory", "hop_rng": "counter"}
+    steps, split = 4, 2
+    ids = [91, 11, 73]
+    draws = []
+
+    def record_draw(seed, trajectory_ids, step, dtype):
+        draws.append((seed, trajectory_ids.tolist(), step))
+        return counter_uniform(seed, trajectory_ids, step, dtype)
+
+    monkeypatch.setattr("seqm.NonadiabaticDynamics.counter_uniform", record_draw)
+    continuous = _run_continuous(
+        params,
+        device,
+        species.clone(),
+        coordinates.clone(),
+        str(tmp_path / "continuous"),
+        [0, 1, 2],
+        steps,
+        trajectory_ids=ids,
+    )
+    resumed = _run_checkpoint_resume(
+        params,
+        device,
+        species.clone(),
+        coordinates.clone(),
+        str(tmp_path / "resumed"),
+        [0, 1, 2],
+        steps,
+        split,
+        trajectory_ids=ids,
+    )
+    # The restart gets no seed or IDs, so both must come from the checkpoint.
+    assert draws == [(0, ids, step) for step in range(steps)] * 2
+    _compare_runs(continuous, resumed, steps)
 
 
 @pytest.mark.parametrize("method", NONADIABATIC_METHODS)

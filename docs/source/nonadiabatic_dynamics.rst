@@ -119,7 +119,8 @@ If ``molecule.velocities`` is already defined before ``dyn.run(...)``, PYSEQM
 uses those velocities directly. They must have shape ``(nmol, natoms, 3)`` and
 units of Angstrom/fs. If velocities are not set, they are sampled from a
 Maxwell-Boltzmann distribution at ``Temp``. The ``seed`` argument controls both
-initial velocity sampling and stochastic hop draws.
+initial velocity sampling and stochastic hop draws, unless you set
+``nonadiabatic['hop_rng_seed']``.
 
 Important FSSH inputs
 ---------------------
@@ -191,6 +192,57 @@ Important FSSH inputs
 
 ``nonadiabatic['detect_crossings']``
   Enables trivial crossing detection. The default is ``True``.
+
+``nonadiabatic['substep_mode']``
+  Each nuclear step uses 8 to 80 electronic substeps, more when the coupling is
+  large. With ``'batch_max'``, the default, every trajectory takes as many as the
+  one that needs the most. With ``'per_trajectory'``, each takes only its own.
+
+``nonadiabatic['hop_rng']``
+  Source of the random numbers for hops. ``'torch'``, the default, uses the
+  global PyTorch generator. ``'counter'`` computes each number from the hop seed,
+  the trajectory ID and the step.
+
+``nonadiabatic['hop_rng_seed']``
+  Integer hop seed for ``'counter'``. The default is the ``seed`` passed to ``run``.
+
+``trajectory_ids``
+  Unique integer IDs for the trajectories in the batch, used by ``'counter'``. The
+  default is the position in the batch. Set them when you split an ensemble over
+  several batches, otherwise trajectories in different batches share random numbers.
+
+Results that do not depend on the batch
+---------------------------------------
+
+By default, a trajectory can change when you run it in a different batch. A
+coupling spike in one trajectory changes the substeps of all the others, and the
+hop draws depend on batch size and order. To avoid both, use
+
+.. code-block:: python
+
+   seqm_parameters["nonadiabatic"] = {
+       "tdc_method": "hamiltonian_fd",
+       "substep_mode": "per_trajectory",
+       "hop_rng": "counter",
+   }
+   dyn = SurfaceHoppingDynamics(
+       seqm_parameters=seqm_parameters,
+       trajectory_ids=[91, 11],
+       timestep=0.1,
+       initial_state=2,
+       output=output,
+   ).to(device)
+
+Keep each ID with its initial coordinates and velocities, and use the same seed
+for every batch. Checkpoints store the seed and the IDs.
+
+Some differences remain:
+
+- The default ``tdc_method``, ``'overlap'``, falls back to ``'hamiltonian_fd'`` for
+  the whole batch when it fails for one trajectory. The other two methods do not.
+- Sampled initial velocities and Langevin noise use the global PyTorch generator.
+- Self-consistent calculations converge as a batch, so results agree to within
+  the convergence tolerances. Small differences can grow in long trajectories.
 
 Output and HDF5 layout
 ----------------------

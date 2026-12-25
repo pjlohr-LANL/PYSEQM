@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from numbers import Integral
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Union
 
@@ -6,6 +7,7 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 from seqm.seqm_functions.rcis_batch import _uniform_molecule_dimensions, packone_batch
+from seqm.utils.counter_rng import counter_uniform
 from seqm.utils.torch_compile import optional_compile_function
 
 from .dynamics.tdc_hamiltonian_fd import compute_tdc_hamiltonian_fd
@@ -21,6 +23,12 @@ from .seqm_functions.scf_loop import build_initial_density
 
 HBAR_EV_FS = 0.6582119514  # Planck's constant (reduced) in eV·fs
 _electronic_propagation_dispatch = None
+
+# Adaptive rule for the number of RK4 substeps in one nuclear step.
+_SUBSTEP_BASE = 8
+_SUBSTEP_MAX = 80
+_SUBSTEP_TRIGGER = 1.0
+_SUBSTEP_ETA = 0.25
 
 _TERM_S0_S1_GAP = 1
 _TERM_SCF_FAILED = 2
@@ -90,11 +98,33 @@ def _electronic_rhs(xr, yi, theta, nac_proj):
     return dx, dy
 
 
-def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: float, nsub: int):
+def _substep_counts(nd_old, nd_new, dt_total: float, live=None):
+    """Number of RK4 substeps each trajectory needs, more during coupling spikes.
+
+    The severity ``chi = dt * max(|D_old|, |D_new|, |D_new - D_old|)`` is dimensionless.
+    With dt = 0.1 fs and D = 100 fs^-1, chi = 10. Up to the trigger, the count is the base.
+    Above it, the count grows by one per ``eta`` until it reaches the maximum.
+    Trajectories outside ``live`` get the base count.
+    """
+    largest = torch.maximum(torch.maximum(nd_old.abs(), nd_new.abs()), (nd_new - nd_old).abs())
+    chi = dt_total * largest.amax(dim=(1, 2))
+    extra = torch.ceil(torch.clamp((chi - _SUBSTEP_TRIGGER) / _SUBSTEP_ETA, min=0.0))
+    extra = torch.nan_to_num(extra, nan=_SUBSTEP_MAX).clamp(max=_SUBSTEP_MAX)
+    counts = (_SUBSTEP_BASE + extra.to(torch.int64)).clamp(max=_SUBSTEP_MAX)
+    return counts if live is None else counts.masked_fill(~live, _SUBSTEP_BASE)
+
+
+def _electronic_propagation_kernel(
+    amp, e0, e1, nd_old, nd_new, eye, dt_total: float, nsub: int, row_substeps=None
+):
+    """Propagate the amplitudes over one nuclear step with ``nsub`` RK4 substeps.
+
+    With ``row_substeps``, each trajectory takes its own number of substeps, at most ``nsub``.
+    """
     de = e1 - e0
     dnd = nd_new - nd_old
 
-    inv_nsub = 1.0 / nsub
+    inv_nsub = 1.0 / nsub if row_substeps is None else 1.0 / row_substeps.to(amp.dtype)[:, None]
     de_sub = de * inv_nsub
     dt_sub = dt_total * inv_nsub
     half_dt_sub = 0.5 * dt_sub
@@ -114,6 +144,8 @@ def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: f
         e1s = e0 + tau * de
         e2s = e0 + tau_half * de
 
+        if row_substeps is not None:  # Broadcast over the coupling matrices as well.
+            tau, tau_half, tau_full = tau[..., None], tau_half[..., None], tau_full[..., None]
         nd1 = nd_old + tau * dnd
         nd2 = nd_old + tau_half * dnd
         nd4 = nd_old + tau_full * dnd
@@ -135,9 +167,15 @@ def _electronic_propagation_kernel(amp, e0, e1, nd_old, nd_new, eye, dt_total: f
         th4 = th - dt_over_hbar * e2s
         dx4, dy4 = _electronic_rhs(x4, y4, th4, nd4)
 
-        x = x + one_sixth_dt * (dx1 + 2.0 * dx2 + 2.0 * dx3 + dx4)
-        y = y + one_sixth_dt * (dy1 + 2.0 * dy2 + 2.0 * dy3 + dy4)
-        th = th - e2s * dt_over_hbar
+        x_new = x + one_sixth_dt * (dx1 + 2.0 * dx2 + 2.0 * dx3 + dx4)
+        y_new = y + one_sixth_dt * (dy1 + 2.0 * dy2 + 2.0 * dy3 + dy4)
+        th_new = th - e2s * dt_over_hbar
+        if row_substeps is not None:  # Keep trajectories that have taken their last substep.
+            active = (s < row_substeps)[:, None]
+            x_new = torch.where(active, x_new, x)
+            y_new = torch.where(active, y_new, y)
+            th_new = torch.where(active, th_new, th)
+        x, y, th = x_new, y_new, th_new
 
     th = torch.remainder(th + torch.pi, 2.0 * torch.pi) - torch.pi
 
@@ -199,6 +237,7 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         initial_state: Union[int, torch.Tensor] = 1,
         damp: Optional[float] = None,
         *args,
+        trajectory_ids: Optional[Union[List[int], torch.Tensor]] = None,
         **kwargs,
     ):
         if "damp" in kwargs:
@@ -272,6 +311,68 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         self._has_terminated = False
         self._terminate_run = False
         self._reset_cis_guess = False
+        # Options that keep a trajectory independent of the others in its batch.
+        self._substep_mode = str(na_cfg.get("substep_mode", "batch_max")).strip().lower()
+        if self._substep_mode not in ("batch_max", "per_trajectory"):
+            raise ValueError(
+                "nonadiabatic.substep_mode must be 'batch_max' or 'per_trajectory', "
+                f"got {self._substep_mode!r}."
+            )
+        self._hop_rng = str(na_cfg.get("hop_rng", "torch")).strip().lower()
+        if self._hop_rng not in ("torch", "counter"):
+            raise ValueError(f"nonadiabatic.hop_rng must be 'torch' or 'counter', got {self._hop_rng!r}.")
+        hop_seed = na_cfg.get("hop_rng_seed")
+        if hop_seed is not None and (isinstance(hop_seed, bool) or not isinstance(hop_seed, Integral)):
+            raise ValueError(f"nonadiabatic.hop_rng_seed must be an integer, got {hop_seed!r}.")
+        self._hop_rng_seed: Optional[int] = None if hop_seed is None else int(hop_seed)
+        self.trajectory_ids = trajectory_ids
+        self._hop_step = 0
+
+    @property
+    def trajectory_ids(self) -> Optional[torch.Tensor]:
+        """IDs that select the ``hop_rng='counter'`` draws, in batch order."""
+        return self._trajectory_ids
+
+    @trajectory_ids.setter
+    def trajectory_ids(self, value):
+        if value is not None:
+            value = torch.as_tensor(value)
+            integers = not (value.dtype == torch.bool or value.is_floating_point() or value.is_complex())
+            if value.ndim != 1 or not integers:
+                raise ValueError("trajectory_ids must be a one-dimensional sequence of integers.")
+            if value.unique().numel() != value.numel():
+                raise ValueError("trajectory_ids must be unique within a batch.")
+            value = value.to(torch.int64, copy=True)
+        self._trajectory_ids = value
+
+    def _trajectory_ids_on(self, nmol: int, device) -> torch.Tensor:
+        if self._trajectory_ids is None:
+            return self._get_arange(nmol, device=device)
+        if self._trajectory_ids.numel() != nmol:
+            raise ValueError(
+                f"trajectory_ids has {self._trajectory_ids.numel()} entries for {nmol} trajectories."
+            )
+        self._trajectory_ids = self._trajectory_ids.to(device)
+        return self._trajectory_ids
+
+    def run(
+        self,
+        molecule,
+        steps,
+        learned_parameters=None,
+        reuse_P=True,
+        remove_com=None,
+        seed=None,
+        *args,
+        **kwargs,
+    ):
+        if self._hop_rng == "counter":
+            if seed is not None and self.seqm_parameters["nonadiabatic"].get("hop_rng_seed") is None:
+                self._hop_rng_seed = int(seed)
+            if self._hop_rng_seed is None:
+                raise ValueError("hop_rng='counter' needs nonadiabatic.hop_rng_seed or run(seed=...).")
+            self._trajectory_ids_on(molecule.species.shape[0], molecule.coordinates.device)
+        return super().run(molecule, steps, learned_parameters, reuse_P, remove_com, seed, *args, **kwargs)
 
     def _enable_torch_compile_if_requested(self, molecule):
         was_applied = self._torch_compile_applied
@@ -812,31 +913,13 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         e0 = energies_old
         e1 = energies_new
 
-        # ------------------------------------------------------------------
         live = self._live_mask()
-        # Cheap adaptive nsub: default baseline, increase only for NAC spikes.
-        # ------------------------------------------------------------------
+        row_substeps = None
         if substeps is None:
-            base = 8
-            nmax = 80
-            eta_nac = 0.25
-
-            # Dimensionless NAC severity over the nuclear step.
-            # chi = dt * max(max |D|, max |Delta D|)
-            # With dt = 0.1 fs and D = 100 fs^-1, chi = 10.
-            nd_old_max = nd_old if live is None else nd_old[live]
-            nd_new_max = nd_new if live is None else nd_new[live]
-            dmax = torch.maximum(torch.abs(nd_old_max), torch.abs(nd_new_max)).amax()
-            djump = torch.abs(nd_new_max - nd_old_max).amax()
-            chi = dt_total * torch.maximum(dmax, djump)
-
-            # Soft spike response:
-            #
-            # nsub = base                                if chi <= trigger
-            # nsub = base + ceil((chi-trigger)/eta_nac)  otherwise
-            extra = torch.ceil(torch.clamp((chi - 1.0) / eta_nac, min=0.0))
-            nsub = base + int(extra.to(torch.int64).item())
-            nsub = min(nsub, nmax)
+            counts = _substep_counts(nd_old, nd_new, dt_total, live)
+            nsub = int(counts.max().item())
+            if self._substep_mode == "per_trajectory" and nsub > _SUBSTEP_BASE:
+                row_substeps = counts
         else:
             nsub = int(substeps)
 
@@ -848,7 +931,8 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             propagate = _electronic_propagation_dispatch
         else:
             propagate = _electronic_propagation_kernel
-        amp_new, hop_int = propagate(amp, e0, e1, nd_old, nd_new, eye, float(dt_total), nsub)
+        args = (amp, e0, e1, nd_old, nd_new, eye, float(dt_total), nsub)
+        amp_new, hop_int = propagate(*args) if row_substeps is None else propagate(*args, row_substeps)
         if live is None:
             amp.copy_(amp_new)
             self._hop_integral = hop_int
@@ -1100,6 +1184,8 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             "post_hop_holdoff": self._tensor_cpu(getattr(self, "post_hop_holdoff", None)),
             "prev_state": self._tensor_cpu(getattr(self, "prev_state", None)),
             "current_potential": self._tensor_cpu(self._current_potential),
+            "hop_rng_seed": self._hop_rng_seed,
+            "trajectory_ids": self._tensor_cpu(self._trajectory_ids),
         }
         if self._termination_enabled:
             nad_state.update(
@@ -1178,6 +1264,8 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
             value = resume_state.get(name)
             if torch.is_tensor(value):
                 setattr(nad, f"_{name}", value.to(device))
+        nad._hop_rng_seed = resume_state.get("hop_rng_seed", nad._hop_rng_seed)
+        nad.trajectory_ids = resume_state.get("trajectory_ids")
         nad._resume_state = resume_state
         Molecular_Dynamics_Langevin._restore_rng(ckpt)
 
@@ -1377,7 +1465,11 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
 
         # Cumulative draw per molecule
         cumsum = torch.cumsum(g_rows, dim=1)
-        r = torch.rand(nmol, device=device)
+        if self._hop_rng == "counter":
+            ids = self._trajectory_ids_on(nmol, device)
+            r = counter_uniform(self._hop_rng_seed, ids, self._hop_step, dtype=cumsum.dtype)
+        else:
+            r = torch.rand(nmol, device=device)
         # Use a strict comparison so a zero-valued draw does not select a
         # zero-probability first bin and turn into a self-hop.
         cmp = cumsum > r.unsqueeze(1)
@@ -1538,6 +1630,7 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
 
         # ---------------- end trivial crossing handling ----------------
 
+        self._hop_step = current_step
         hop_targets_t = self._attempt_hop()
         if live_mask is not None:
             hop_targets_t = hop_targets_t.masked_fill(~live_mask, -1)

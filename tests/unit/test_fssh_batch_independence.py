@@ -1,0 +1,166 @@
+"""Surface hopping options that keep a trajectory independent of the others in its batch."""
+
+import contextlib
+import io
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from scripts.tully_surface_hopping.TullyModels import TullyFSSH, TullyModel, TullyMolecule
+from seqm.NonadiabaticDynamics import _electronic_propagation_kernel, _substep_counts
+from seqm.utils.counter_rng import _mix64, _mix_scalar, _signed, counter_uniform
+
+DT = 0.05
+
+
+def test_counter_hash_matches_splitmix64():
+    assert _mix_scalar(0x9E3779B97F4A7C15) == 0xE220A8397B1DCDAF  # First published output for seed 0.
+    values = [0, 1, 2**63 - 1, 2**63, 2**64 - 1]
+    values += np.random.default_rng(5).integers(0, 2**63, size=1000).tolist()
+    actual = _mix64(torch.tensor([_signed(v) for v in values]))
+    assert actual.tolist() == [_signed(_mix_scalar(v)) for v in values]
+
+
+def test_counter_draws_depend_only_on_seed_id_and_step():
+    ids = torch.arange(1000)
+    draws = counter_uniform(422, ids, 31)
+    order = torch.randperm(1000, generator=torch.Generator().manual_seed(1))
+    assert torch.equal(counter_uniform(422, ids[order], 31), draws[order])
+    assert torch.equal(counter_uniform(422, ids[123:124], 31), draws[123:124])
+    for other in (counter_uniform(423, ids, 31), counter_uniform(422, ids, 32)):
+        assert (other != draws).all()
+
+
+def test_counter_draws_are_uniform_and_uncorrelated():
+    stats = pytest.importorskip("scipy.stats")
+    ids = torch.arange(100_000)
+    draws = counter_uniform(422, ids, 7)
+    over_steps = torch.cat([counter_uniform(9, torch.tensor([3]), step) for step in range(20_000)])
+    for sample in (draws, over_steps):
+        assert 0.0 <= sample.min() and sample.max() < 1.0
+        assert stats.kstest(sample.numpy(), "uniform").pvalue > 1e-3
+    next_step, next_seed = counter_uniform(422, ids, 8), counter_uniform(423, ids, 7)
+    for a, b in ((draws, next_step), (draws, next_seed), (draws[:-1], draws[1:])):
+        assert abs(np.corrcoef(a, b)[0, 1]) < 0.015  # Five standard errors.
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_largest_counter_draw_is_below_one(monkeypatch, dtype):
+    all_bits = torch.tensor([0, -1])
+    monkeypatch.setattr("seqm.utils.counter_rng._counter_bits", lambda *args: all_bits)
+    assert counter_uniform(0, all_bits, 0, dtype).tolist() == [0.0, 1.0 - torch.finfo(dtype).eps / 2]
+
+
+def test_substep_counts_follow_each_trajectory():
+    # chi = dt * coupling, then min(8 + ceil((chi - 1) / 0.25), 80) above chi = 1.
+    chi = torch.tensor([0.5, 1.0, 1.1, 1.5, 3.0, 100.0, math.inf, math.nan], dtype=torch.float64)
+    expected = [8, 8, 9, 10, 16, 80, 80, 80]
+    coupling = torch.zeros(8, 2, 2, dtype=torch.float64)
+    coupling[:, 0, 1] = chi / DT
+    zero = torch.zeros_like(coupling)
+    assert _substep_counts(coupling, zero, DT).tolist() == expected
+    assert _substep_counts(zero, -coupling, DT).tolist() == expected
+    # The change over the step counts too: 0.8 to -0.8 is a jump of 1.6.
+    assert _substep_counts(coupling[:1] * 1.6, coupling[:1] * -1.6, DT).tolist() == [11]
+    live = torch.arange(8) != 5
+    assert _substep_counts(coupling, zero, DT, live).tolist() == [8, 8, 9, 10, 16, 8, 80, 80]
+
+
+def test_batched_propagation_matches_one_trajectory_at_a_time():
+    g = torch.Generator().manual_seed(1)
+
+    def random(*shape):
+        return torch.randn(*shape, generator=g, dtype=torch.float64)
+
+    counts = torch.tensor([8, 80, 13, 9])
+    amp, e0, e1 = random(4, 3, 3), random(4, 3), random(4, 3)
+    nd_old, nd_new = (a - a.transpose(1, 2) for a in (10 * random(4, 3, 3), 10 * random(4, 3, 3)))
+    args = (amp, e0, e1, nd_old, nd_new)
+    eye = torch.eye(3, dtype=torch.float64).unsqueeze(0)
+    out, hop = _electronic_propagation_kernel(*args, eye, DT, 80, counts)
+    for i, count in enumerate(counts.tolist()):
+        row = (a[i : i + 1] for a in args)
+        expected_out, expected_hop = _electronic_propagation_kernel(*row, eye, DT, count)
+        torch.testing.assert_close(out[i : i + 1], expected_out, rtol=0, atol=1e-11)
+        torch.testing.assert_close(hop[i : i + 1], expected_hop, rtol=0, atol=1e-11)
+
+
+VELOCITIES = (0.11, 0.18, 0.26, 0.40, 0.55, 0.75)
+
+
+def _sharp_crossing(x):
+    """Tully's first model with weak coupling, so the coupling spikes at the crossing."""
+    a, b, c, d = 0.27211386246, 3.02356179940, 0.0027211386246, 3.57106482609
+    decay = torch.exp(-b * x.abs())
+    v11, dv11 = a * (1.0 - decay) * torch.sign(x), a * b * decay
+    v12 = c * torch.exp(-d * x * x)
+    return TullyModel._two_state_from_diabatic(v11, -v11, v12, dv11, -dv11, -2.0 * d * x * v12)
+
+
+def _run_tully(ids, **options):
+    dyn = TullyFSSH(TullyModel(_sharp_crossing, name="sharp"), timestep=0.25, nonadiabatic=options)
+    dyn.trajectory_ids = ids
+    velocities = torch.tensor([VELOCITIES[i] for i in ids], dtype=torch.float64)
+    # Every trajectory reaches the crossing after 12 fs.
+    molecule = TullyMolecule(x0=-12.0 * velocities, v0=velocities, mass=1.0971598, dtype=torch.float64)
+    with contextlib.redirect_stdout(io.StringIO()):
+        dyn.run(molecule, steps=200, reuse_P=True, remove_com=None, seed=11)
+    results = {}
+    for row, i in enumerate(ids):
+        hops = [(e.step, e.from_state, e.to_state, e.accepted) for e in dyn.hop_log if e.mol_index == row]
+        final = torch.cat((dyn.populations[row], molecule.coordinates[row, 0], molecule.velocities[row, 0]))
+        results[i] = hops, final
+    return results
+
+
+def test_trajectories_do_not_depend_on_their_batch():
+    ids = [4, 1, 5, 0, 3, 2]
+    options = {"substep_mode": "per_trajectory", "hop_rng": "counter"}
+    batched = _run_tully(ids, **options)
+    assert any(hops for hops, _ in batched.values())
+    alone = {i: _run_tully([i], **options)[i] for i in ids}
+    for i in ids:
+        assert batched[i][0] == alone[i][0]
+        torch.testing.assert_close(batched[i][1], alone[i][1], rtol=0, atol=1e-10)
+
+    # By default the largest coupling in the batch sets every trajectory's substeps.
+    shared = _run_tully(ids, hop_rng="counter")
+    assert max((shared[i][1] - alone[i][1]).abs().max() for i in ids) > 1e-9
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [("substep_mode", "unknown"), ("hop_rng", "unknown"), ("hop_rng_seed", 0.5), ("hop_rng_seed", True)],
+)
+def test_invalid_option_is_named(key, value):
+    with pytest.raises(ValueError, match=f"nonadiabatic.{key}"):
+        TullyFSSH(TullyModel.single_crossing(), nonadiabatic={key: value})
+
+
+@pytest.mark.parametrize("ids", [[12, 12], [1.5, 2.0], [[1, 2]], [True, False]])
+def test_invalid_trajectory_ids(ids):
+    dyn = TullyFSSH(TullyModel.single_crossing())
+    with pytest.raises(ValueError, match="trajectory_ids"):
+        dyn.trajectory_ids = ids
+
+
+def test_counter_draws_need_a_seed_and_one_id_per_trajectory():
+    dyn = TullyFSSH(TullyModel.single_crossing(), nonadiabatic={"hop_rng": "counter"})
+    with pytest.raises(ValueError, match="hop_rng_seed"):
+        dyn.run(TullyMolecule(-1.0, 0.1), steps=1)
+    dyn.trajectory_ids = [3, 4]
+    with pytest.raises(ValueError, match="2 entries for 1 trajectories"):
+        dyn.run(TullyMolecule(-1.0, 0.1), steps=1, seed=0)
+
+
+@pytest.mark.parametrize("hop_seed, expected", [(None, [0, 23]), (17, [17, 17])])
+def test_run_seed_sets_the_hop_seed_unless_configured(hop_seed, expected):
+    options = {"hop_rng": "counter", "hop_rng_seed": hop_seed}
+    dyn = TullyFSSH(TullyModel.single_crossing(), nonadiabatic=options)
+    used = []
+    for seed in (0, 23):
+        dyn.run(TullyMolecule(-1.0, 0.1), steps=1, seed=seed)
+        used.append(dyn._hop_rng_seed)
+    assert used == expected
