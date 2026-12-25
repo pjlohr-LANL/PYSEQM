@@ -178,6 +178,31 @@ def test_md_basic_batch_mixed(tmp_path, device, batch_molecule_data, method):
         _assert_md_metrics(current, expected, tol_drift=1e-2, tol_slope=1e-3)
 
 
+@pytest.mark.parametrize("cadences", [(2, 3), (np.int64(2), 3), (2.0, np.float64(3))])
+def test_md_independent_vector_cadences(tmp_path, device, methane_molecule_data, cadences):
+    species, coordinates = methane_molecule_data
+    params = _seqm_parameters("AM1")
+    molecule = _build_molecule(device, species, coordinates, params)
+    prefix = str(tmp_path / "md_vector_cadences")
+    output = _output_config(prefix, [0])
+    output["h5"] = dict(zip(("coordinates", "forces"), cadences))
+    md = Molecular_Dynamics_Basic(seqm_parameters=params, timestep=0.5, Temp=300.0, output=output).to(device)
+
+    _run_md(md, molecule, steps=6)
+    with h5py.File(f"{prefix}.0.h5", "r") as h5:
+        for name, expected in (("coordinates", [0, 2, 4, 6]), ("forces", [0, 3, 6])):
+            assert h5[name].attrs["n_written"] == len(expected)
+            np.testing.assert_array_equal(h5[name]["steps"], expected)
+
+
+@pytest.mark.parametrize("value", [2.5, float("nan"), float("inf"), "2", None])
+def test_md_rejects_vector_cadence_that_is_not_a_whole_number(value):
+    params = {**_seqm_parameters("AM1"), "elements": [0, 1, 6]}
+    output = {"molid": [0], "h5": {"coordinates": 1, "forces": value}}
+    with pytest.raises(ValueError, match=r"output\.h5\.forces must be a whole number of steps"):
+        Molecular_Dynamics_Basic(seqm_parameters=params, timestep=0.5, output=output)
+
+
 @pytest.mark.parametrize("method", LANGEVIN_METHODS)
 def test_md_langevin_single(tmp_path, device, methane_molecule_data, method):
     species, coordinates = methane_molecule_data
