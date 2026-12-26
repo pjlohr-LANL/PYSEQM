@@ -150,6 +150,8 @@ def test_only_trajectories_with_an_unreliable_overlap_use_the_fallback(
     monkeypatch.setattr("seqm.NonadiabaticDynamics.compute_tdc_hamiltonian_fd", lambda *a, **k: fallback)
     original = SurfaceHoppingDynamics._time_derivative_coupling
 
+    overlap = {}  # Each solve can give a state the other sign, so compare within one run.
+
     def coupling(unreliable, **options):
         keep = 1.0 - torch.tensor(unreliable, dtype=torch.float64, device=device)[:, None, None]
 
@@ -158,7 +160,8 @@ def test_only_trajectories_with_an_unreliable_overlap_use_the_fallback(
                 orbitals = orbitals * keep
             else:
                 amplitudes = amplitudes * keep
-            return original(self, molecule, coords, orbitals, amplitudes, *args)
+            overlap["coupling"], failed = original(self, molecule, coords, orbitals, amplitudes, *args)
+            return overlap["coupling"], failed
 
         monkeypatch.setattr(SurfaceHoppingDynamics, "_time_derivative_coupling", without_previous)
         parameters = _seqm_parameters("AM1", excited=True)
@@ -174,11 +177,10 @@ def test_only_trajectories_with_an_unreliable_overlap_use_the_fallback(
         dyn.run(molecule, steps=1, reuse_P=True, remove_com=None, seed=0)
         return dyn._cache_old["nac_dot"]
 
-    overlap = coupling([0, 0, 0])
-    assert ((overlap - fallback).abs().amax(dim=(1, 2)) > 1.0).all()
     own = coupling([0, 1, 0], batch_independent=True)
+    assert ((overlap["coupling"] - fallback).abs().amax(dim=(1, 2)) > 1.0).all()
     torch.testing.assert_close(own[1], fallback[1], rtol=0, atol=0)
-    torch.testing.assert_close(own[[0, 2]], overlap[[0, 2]], rtol=0, atol=1e-9)
+    torch.testing.assert_close(own[[0, 2]], overlap["coupling"][[0, 2]], rtol=0, atol=0)
     # By default one unreliable overlap switches the whole batch.
     torch.testing.assert_close(coupling([0, 1, 0]), fallback, rtol=0, atol=0)
 
