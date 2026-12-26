@@ -391,7 +391,8 @@ CIS state ordering can swap near very small energy gaps. When
 overlap matrix. If two states have effectively exchanged identity, the driver
 treats this as a trivial crossing instead of a stochastic hop:
 
-- electronic amplitudes are relabeled to follow the state identities,
+- each state is followed through the step, with its energy, couplings and sign,
+  and the electronic amplitudes are then relabeled to the new order,
 - the active surface is relabeled if it participates in the crossing,
 - the corresponding time-derivative coupling is zeroed for that step so a
   stochastic hop is not attempted for the same swap,
