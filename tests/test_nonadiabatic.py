@@ -40,6 +40,7 @@ def make_dummy(nstates=2, timestep=1.0, substeps=4):
     nad._hop_integral = None
     nad._apc_window = 2
     nad._detect_crossings_flag = True
+    nad._trivial_crossing_mask = None
     # Minimal state/caches used by internal helpers.
     nad._eye_cache = {}
     nad._arange_cache = {}
@@ -327,8 +328,63 @@ def test_surface_hopping_trivial_crossing_logs_hop_event(monkeypatch):
     assert dyn.hop_log[0].from_state == 0
     assert dyn.hop_log[0].to_state == 1
     assert dyn.hop_log[0].step == 6
-    assert torch.allclose(dyn._amp_phase[0, 0], torch.zeros(3, dtype=torch.float64))
-    assert torch.allclose(dyn._amp_phase[0, 1], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))
+
+
+@pytest.mark.parametrize("signs", [(1, 1), (1, -1), (-1, 1), (-1, -1)])
+def test_the_propagation_follows_the_states_through_a_crossing(signs):
+    # States 1 and 2 cross without coupling to each other, but both couple to states 0 and 3.
+    # Followed through the crossing, their couplings are constant and the exact solution is known.
+    dt = 0.2
+    tau = torch.zeros((4, 4), dtype=torch.float64)
+    tau[0, 1], tau[0, 2], tau[1, 3], tau[2, 3] = 0.25, -0.4, 0.3, 0.15
+    tau = tau - tau.T
+    start = torch.tensor([-0.3, -0.02, 0.01, 0.35], dtype=torch.float64)
+    end = torch.tensor([-0.3, 0.02, -0.01, 0.35], dtype=torch.float64)
+    old = torch.tensor([0.6, 0.5 + 0.2j, 0.3 - 0.4j, 0.3j], dtype=torch.complex128)
+    old = old / torch.linalg.vector_norm(old)
+    exact, n = old, 400
+    for k in range(n):
+        energy = torch.lerp(start, end, (k + 0.5) / n)
+        generator = torch.diag(1j * energy / namd_module.HBAR_EV_FS) + tau
+        exact = torch.linalg.matrix_exp(-generator * dt / n) @ exact
+
+    # After the step the states are numbered by energy, and the two that crossed have arbitrary signs.
+    order, signs = torch.tensor([0, 2, 1, 3]), torch.tensor([1, *signs, 1], dtype=torch.float64)
+    vectors = torch.matrix_exp(tau * dt)
+    cache_old = {
+        "energies": start[None],
+        "nac_dot": tau[None].clone(),
+        "cis_amp": torch.eye(4, dtype=torch.float64)[None],
+    }
+    cache_new = {
+        "energies": end[order][None],
+        "nac_dot": (tau[order][:, order] * signs[:, None] * signs)[None],
+        "cis_amp": (vectors.T[order] * signs[:, None])[None],
+    }
+    nad = make_dummy(nstates=4, timestep=dt, substeps=None)
+    nad._amp_phase = torch.stack((old.real, old.imag, torch.zeros(4, dtype=torch.float64)), dim=-1)[None]
+    nad._trivial_crossing_mask = nad._detect_crossings(cache_old, cache_new)
+    assert nad._trivial_crossing_mask.tolist() == [[-1, 2, 1, -1]]
+    nad._propagate_electronic(cache_old, cache_new)
+
+    expected = exact[order] * signs
+    torch.testing.assert_close(nad._coeffs_complex()[0], expected, rtol=0, atol=1e-6)
+    probability = 2 * dt * (expected[0].conj() * expected).real * cache_new["nac_dot"][0, 0]
+    torch.testing.assert_close(nad._hop_integral[0, 0], probability, rtol=0, atol=1e-6)
+
+
+def test_three_states_that_change_places_keep_their_populations():
+    nad = make_dummy(nstates=3)
+    nad._amp_phase[0, :, 0] = torch.tensor([0.8, 0.5, 0.11**0.5])
+    zero = torch.zeros((1, 3, 3), dtype=torch.float64)
+    old = torch.eye(3, dtype=torch.float64)[None]
+    # State 0 becomes 1, state 1 becomes 2 and state 2 becomes 0.
+    cache_old = {"energies": zero[0, :1], "nac_dot": zero, "cis_amp": old}
+    cache_new = {"energies": zero[0, :1], "nac_dot": zero, "cis_amp": old[:, [2, 0, 1]]}
+    nad._trivial_crossing_mask = nad._detect_crossings(cache_old, cache_new)
+    nad._propagate_electronic(cache_old, cache_new)
+    expected = torch.tensor([[0.11, 0.64, 0.25]], dtype=torch.float64)
+    torch.testing.assert_close(nad.populations, expected, rtol=0, atol=1e-12)
 
 
 def test_surface_hopping_frustrated_hop_keeps_state_and_records_failure(monkeypatch):

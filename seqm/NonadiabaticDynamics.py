@@ -756,6 +756,9 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         trivial = (perm != i) & (i < perm) & (ov_ip >= thr)
         if not trivial.any():
             return None
+        # Include every state that takes part in the exchange, so that the relabeling is a permutation.
+        for _ in range(n_states - 1):
+            trivial = trivial | trivial.gather(1, perm)
 
         # swap_to[m, i] = j for swapped pairs, else -1
         swap_key = (nmol, n_states, str(device))
@@ -773,7 +776,6 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         full_m = detect_mol_idx[det_row]
 
         swap_to[full_m, i_sel] = j_sel
-        swap_to[full_m, j_sel] = i_sel  # symmetric swap
 
         # Zero time-derivative-couplings for swapped pairs (NEXMD zeros cadiabold/new for cross==2)
         zero_key = (nmol, n_states, str(device))
@@ -797,6 +799,20 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         _zero_nac_dot(cache_new)
 
         return swap_to
+
+    def _crossing_order(self, swap_to, cache_old, cache_new):
+        """Index and sign that each old state has among the new states.
+
+        The driver gives a new state the sign that fits the old state with the same index. After a
+        crossing that is a different state, so the sign has to come from the state it continues.
+        """
+        order = torch.where(swap_to >= 0, swap_to, self._get_arange(swap_to.shape[1], device=swap_to.device))
+        old, new = cache_old["cis_amp"], cache_new["cis_amp"]
+        if old.dim() == 4:  # RPA: use X, as for the detection
+            old, new = old[0], new[0]
+        overlap = (old * new.gather(1, order.unsqueeze(-1).expand_as(new))).sum(dim=-1)
+        flipped = (swap_to >= 0) & (overlap < 0)
+        return order, torch.where(flipped, -1.0, 1.0).to(old.dtype)
 
     def _propagate_electronic(self, cache_old, cache_new, substeps=None):
         if self._amp_phase is None:
@@ -825,6 +841,15 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         # excitation energies
         e0 = energies_old
         e1 = energies_new
+
+        swap_to = self._trivial_crossing_mask
+        if swap_to is not None:
+            # Follow each state through the step: put the new states in the order and sign of the old ones.
+            order, sign = self._crossing_order(swap_to, cache_old, cache_new)
+            rows = self._get_arange(order.shape[0], device=device).view(-1, 1)
+            pairs = (rows.unsqueeze(-1), order.unsqueeze(2), order.unsqueeze(1))
+            e1 = e1[rows, order]
+            nd_new = nd_new[pairs] * sign.unsqueeze(2) * sign.unsqueeze(1)
 
         # ------------------------------------------------------------------
         live = self._live_mask()
@@ -864,6 +889,11 @@ class NonadiabaticDynamicsBase(Molecular_Dynamics_Langevin):
         amp_new, hop_int = propagate(amp, e0, e1, nd_old, nd_new, eye, float(dt_total), nsub)
         if nsub > 8:  # Eight substeps are only used for weak coupling.
             self._check_populations(amp, amp_new, live, nsub)
+        if swap_to is not None:
+            # Return to the order and sign of the new states.
+            scale = torch.stack((sign, sign, torch.ones_like(sign)), dim=-1)  # x and y, not the phase
+            amp_new = torch.empty_like(amp_new).index_put_((rows, order), amp_new * scale)
+            hop_int = torch.empty_like(hop_int).index_put_(pairs, hop_int)
         if live is None:
             amp.copy_(amp_new)
             self._hop_integral = hop_int
@@ -1523,27 +1553,19 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
                 has_swap &= live_mask
 
             if has_swap.any():
-                # Apply relabeling to electronic coefficients in one shot:
-                # new_coeff[p(i)] = old_coeff[i]
+                # The propagation has already relabeled the electronic coefficients.
                 # Build perm = identity then perm[i]=swap_to[i] where defined
                 n_states = swap_to.shape[1]
                 perm = self._get_arange(n_states, device=device).view(1, n_states).repeat(nmol, 1)
                 defined = swap_to >= 0
                 perm[defined] = swap_to[defined]
 
-                sel = has_swap
-                old = self._amp_phase[sel]
-                p = perm[sel]
-                out = old.clone()
-                out.scatter_(dim=1, index=p.unsqueeze(-1).expand_as(old), src=old)
-                self._amp_phase[sel] = out
-
                 # Active relabel if active participates in swap
                 ar = self._get_arange(nmol, device=device)
                 a = self._active_states
                 a2 = perm[ar, a]
 
-                active_swapped = sel & (a2 != a)
+                active_swapped = has_swap & (a2 != a)
                 if active_swapped.any():
                     active_crossed = True
                     swapped_idx = torch.nonzero(active_swapped, as_tuple=False).squeeze(1)
